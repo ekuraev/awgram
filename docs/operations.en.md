@@ -2,8 +2,9 @@
 
 [Русская версия](operations.md)
 
-Operator notes that did not fit the README: update channels, backup
-caveats in hardened mode, manual restore without the bot, and uninstall.
+Operator notes that did not fit the README: update channels, hardened-mode
+caveats (backups and client files), manual restore without the bot, and
+uninstall.
 
 ## Update channels
 
@@ -32,16 +33,75 @@ flag yet. Options:
 
 ## Backups in hardened mode
 
-The installer creates its archives with `chmod 600`, unreadable by the
-`awgram` user. Backups through the bot therefore fully work in **root**
-mode. In hardened mode grant read access manually:
+In hardened mode the service runs as the user `awgram`, while the archive
+`awg_backup_<ts>.tar.gz` is created by `manage backup` as root. For the bot
+to read the archive, the user needs traversal to `backups/` and inheritable
+rights on the new files in it. Since awgram v0.13.6 `awgram-setup` grants all
+of this itself. The archive is read only on installer **v6.3.13 or newer**:
+there it is created with the right mode at once, while older versions run
+`chmod 600` after the fact and turn the ACL off
+([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
+
+What `awgram-setup install --mode hardened` sets (the path is your
+`clients_dir`, `/root/awg` by default):
+
+| Path | Access | Default (for new files) |
+|---|---|---|
+| `/root` and the other directories above `clients_dir` that `awgram` cannot traverse | `u:awgram:x` — traversal only, no listing | — |
+| `/root/awg` | `u:awgram:r-x` on the directory and the existing files | `u:awgram:r-x` |
+| `/root/awg/backups` | `u:awgram:rwx` | `u:awgram:r--`, `g::---`, `o::---` |
+| `/root/awg/backups/awgram` | `u:awgram:rwx` | `u:awgram:rwx` |
+
+`rwx` on `backups/` is needed because after packing the bundle the bot
+removes the installer's archive from there. The `g::---` and `o::---` entries
+of the default ACL are mandatory: with a default ACL the umask does not
+apply, and without them an archive holding the keys would be readable by
+everyone else. For every granted traversal of a parent directory `awgram-setup`
+prints an `ACL: u:awgram:x on …` line. The traversal grant does not list the
+files in `/root`, but a file there that is open to everyone (mode `644`, for
+one) can be read by the bot by name.
+
+Only `awgram-setup install --mode hardened` sets these entries;
+`awgram-setup update` replaces the binary and the script and nothing else. So
+after upgrading to awgram v0.13.6, after reinstalling AmneziaWG (its installer
+resets the permissions of the clients dir) and after `manage restore` (the
+same for the client files), rerun `sudo awgram-setup install --mode hardened`
+— otherwise the hardened-mode bot loses access to the files.
+
+If the installer is older than v6.3.13, `awgram-setup` warns about it, and
+the bot answers every backup with "The backup archive isn't readable": the
+archive stays `600`, but it is left in `backups/` as an installer snapshot.
+Update the installer and rerun `sudo awgram-setup install --mode hardened`
+— a reinstall reapplies the ACLs and keeps the other settings. Until the
+installer is updated, such an archive can be opened for reading by hand —
+the bot will then send it as an installer snapshot, but its own bundle with
+the database still cannot be built:
 
 ```bash
-setfacl -m u:awgram:r /root/awg/backups/*.tar.gz
+sudo setfacl -m u:awgram:r /root/awg/backups/*.tar.gz
 ```
 
-or wait for an installer update
-([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
+## Client files in hardened mode
+
+The installer creates `.conf`, `.png` and `.vpnuri` through a temporary file
+that `mktemp` makes with mode 0600: with a default ACL on the directory the
+rights of a new file come from the directory's ACL, limited by the creation
+mode — the `u:awgram:r-x` entry stops working the moment the file is
+created, and the `chmod 600` after writing only seals it. So the bot cannot
+read the files of clients created after the ACL setup: the config, QR or
+link of such a client cannot be sent through the bot until the rights are
+refreshed. A reinstall reopens the existing files (its recursive `setfacl`
+recalculates the mask):
+
+```bash
+sudo awgram-setup install --yes
+# or only the rights on the client files — a recursive setfacl would cut
+# the bot's write access to backups/:
+sudo setfacl -m u:awgram:rx /root/awg/*.conf /root/awg/*.png /root/awg/*.vpnuri
+```
+
+The files of the next new clients get `600` again — the limitation goes away
+only with a fix in the installer. In root mode there is no such problem.
 
 ## Manual restore from a bundle
 
@@ -70,7 +130,7 @@ The command asks for confirmation and removes only the bot itself:
 |---|---|
 | the `awgram` service (stopped, disabled, unit file deleted) | AmneziaWG, `awg0`, the clients and their configs |
 | the binary `/usr/local/bin/awgram` and its `.bak` copy | the bot's backups in `<clients dir>/backups/awgram` |
-| the `/etc/sudoers.d/awgram` rule and the `awgram` user (hardened) | the `awgram` user's ACLs on the clients dir (hardened) |
+| the `/etc/sudoers.d/awgram` rule and the `awgram` user (hardened) | the `awgram` user's ACLs on the clients dir and its parent directories (hardened) |
 | `awgram-setup` itself | the AmneziaWG installer and its scripts |
 
 The config, the token and the bot's data — `/etc/awgram` (`config.toml`,
@@ -109,10 +169,13 @@ What is left to clean up by hand if everything has to go:
 # the bot's backups (the path is your clients dir, /root/awg by default)
 sudo rm -rf /root/awg/backups/awgram
 
-# hardened mode: the awgram user's ACLs on the clients dir.
+# hardened mode: the awgram user's ACLs on the clients dir and on the parent
+# directories it traverses (/root on the default layout; awgram-setup prints
+# each such directory at install time).
 # Run this BEFORE uninstall, while the user still exists:
 sudo setfacl -R -x u:awgram /root/awg
 sudo setfacl -R -d -x u:awgram /root/awg
+sudo setfacl -x u:awgram /root
 ```
 
 Help for the command — `awgram-setup help uninstall`; the other commands
