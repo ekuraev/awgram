@@ -253,8 +253,10 @@ fn unreadable(e: std::io::Error, path: &Path) -> Error {
 }
 
 /// Ошибка разбора архива: `PermissionDenied` — это не «битый бэкап», а
-/// недоступный файл (hardened-режим инсталлера, root:600), и текст для
-/// пользователя должен быть другим.
+/// недоступный файл: инсталлер до v6.3.13 делает `chmod 600` уже после
+/// создания архива и гасит им ACL (bivlked/amneziawg-installer#256), либо
+/// ACL для пользователя сервиса не выставлен. Текст для пользователя
+/// должен быть другим.
 fn format_err(e: format::FormatError, path: &Path) -> Error {
     match e {
         format::FormatError::Io(io) => unreadable(io, path),
