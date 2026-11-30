@@ -3,6 +3,114 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning — [SemVer](https://semver.org/).
 
+## [0.13.6] — 2026-11-30
+
+### 🇷🇺 Русский
+
+#### 🐛 Исправлено
+
+- **Бэкапы работают в hardened-режиме без ручного `setfacl`** — на инсталлере
+  v6.3.13 и новее
+  ([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
+  Инсталлер с v6.3.13 создаёт архив сразу с нужными правами и больше не
+  делает `chmod` после, поэтому архив читает тот, кому это разрешает default
+  ACL на `backups/`. Прежняя настройка hardened-режима такой ACL не давала:
+  проход по родительским каталогам (`/root` с режимом 700) не открывался,
+  default ACL на `backups/` терялся, если каталога ещё не было, а `install -d
+  -m 700` на существующих каталогах при каждом запуске гасил маску — тот же
+  `chmod`, от которого ушёл инсталлер. Теперь `awgram-setup` выставляет
+  набор, проверенный мейнтейнером инсталлера: `u:awgram:x` на каждом
+  непроходимом каталоге выше `clients_dir`, `rwx` и default `r`/`g::-`/`o::-`
+  на `backups/`, `rwx` и default `rwx` на `backups/awgram/`; режим 700 —
+  только при создании каталога. **После обновления до этой версии выполните
+  `sudo awgram-setup install --mode hardened`**: `awgram-setup update`
+  заменяет бинарник и скрипт, но права не выставляет. В hardened-режиме
+  установщик предупреждает, если инсталлер старше v6.3.13 (его архивы
+  остаются `600`), а при отсутствующем каталоге клиентов советует повторить
+  установку.
+- **Отказ `manage backup` больше не выглядит как «Не удалось разобрать ответ
+  сервера».** Инсталлер отвечает на отказ аварийным конвертом без `path` (с
+  v6.3.13 так приходит, например, занятый путь архива); прежде бот падал на
+  `stat` по пустому пути. Теперь `check()`, `modify()` и `backup()` разбирают
+  аварийный конверт одним помощником: отказ — ошибка операции, причина — в
+  журнале.
+- **Срок с ведущим нулём (`07d`, `010d`) бот отвергает сам.** Инсталлер с
+  v6.4.0 принимает `--expires` числом без ведущего нуля, а до v6.4.0 читал
+  его как восьмеричное (`010d` — 8 дней). Прежде на v6.4.0 клиент с таким
+  сроком не создавался — аварийным конвертом. Подсказка о формате называет
+  правило и диапазон: число от 1 до 9999.
+
+#### 🔧 Изменено
+
+- **Совместимость с инсталлером**: поддерживаемая версия —
+  [v6.4.0](https://github.com/bivlked/amneziawg-installer/releases/tag/v6.4.0) (сверен `--json`-контракт обоих скриптов
+  для v6.3.11–v6.4.0: конверты используемых команд те же, что в v6.0.0, с
+  аддитивными `script_version` и `common_version` в `check --json`, которые
+  бот не читает; отказ `backup` приходит аварийным конвертом без `path`;
+  команда `expiry`, которую бот не вызывает, и строгий `--expires` —
+  см. исправления выше; подробности в
+  [docs/compat.md](docs/compat.md)); минимальная — по-прежнему v5.21.0.
+- **Документация hardened-режима** ([docs/operations.md](docs/operations.md)):
+  что именно выставляет `awgram-setup`, когда права нужно выставить заново
+  (после `awgram-setup update`, переустановки AmneziaWG и `manage restore`)
+  и известное ограничение — файлы клиентов, созданных после настройки ACL,
+  бот в hardened-режиме не читает
+  ([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+
+### 🇬🇧 English
+
+#### 🐛 Fixed
+
+- **Backups work in hardened mode without manual `setfacl`** — on installer
+  v6.3.13 and newer
+  ([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
+  Since v6.3.13 the installer creates the archive with the right mode at
+  once and no longer runs `chmod` afterwards, so the archive is read by
+  whoever the default ACL on `backups/` allows. The previous hardened setup
+  did not provide that ACL: traversal of the parent directories (`/root`,
+  mode 700) was never granted, the default ACL on `backups/` was lost when
+  the directory did not exist yet, and `install -d -m 700` on the existing
+  directories recalculated the mask on every run — the same `chmod` the
+  installer moved away from. Now `awgram-setup` sets the combination the
+  installer's maintainer verified: `u:awgram:x` on every directory above
+  `clients_dir` the service cannot traverse, `rwx` and default
+  `r`/`g::-`/`o::-` on `backups/`, `rwx` and default `rwx` on
+  `backups/awgram/`; mode 700 only when a directory is created. **After
+  upgrading to this version run `sudo awgram-setup install --mode
+  hardened`**: `awgram-setup update` replaces the binary and the script but
+  does not set the permissions. In hardened mode the installer warns when
+  the installer is older than v6.3.13 (its archives stay `600`), and when
+  the clients directory is missing it advises to rerun the setup.
+- **A refused `manage backup` is no longer shown as "Failed to parse server
+  response".** The installer answers a refusal with an emergency envelope
+  without `path` (since v6.3.13 an occupied archive path comes this way, for
+  one); the bot used to fail on `stat` of the empty path. Now `check()`,
+  `modify()` and `backup()` parse the emergency envelope with one shared
+  helper: a refusal is an operation error, the reason goes to the log.
+- **A duration with a leading zero (`07d`, `010d`) is rejected by the bot
+  itself.** Since v6.4.0 the installer takes `--expires` as a number without
+  a leading zero, and before v6.4.0 it read it as octal (`010d` — 8 days).
+  Previously on v6.4.0 the client with such a duration was not created —
+  the installer answered with an emergency envelope. The duration format
+  hint names the rule and the range: a number from 1 to 9999.
+
+#### 🔧 Changed
+
+- **Installer compatibility**: supported version is [v6.4.0](https://github.com/bivlked/amneziawg-installer/releases/tag/v6.4.0) (the
+  `--json` contract of both scripts is verified for v6.3.11–v6.4.0: the
+  envelopes of the commands in use are the same as in v6.0.0 with the
+  additive `script_version` and `common_version` in `check --json`, which
+  the bot does not read; a refused `backup` comes as an emergency envelope
+  without `path`; the `expiry` command, which the bot does not call, and
+  the strict `--expires` — see the fixes above; details in
+  [docs/compat.en.md](docs/compat.en.md)); the minimum is still v5.21.0.
+- **Hardened-mode documentation** ([docs/operations.en.md](docs/operations.en.md)):
+  what exactly `awgram-setup` sets, when the permissions have to be set
+  again (after `awgram-setup update`, reinstalling AmneziaWG and `manage
+  restore`), and the known limitation — the bot in hardened mode cannot read
+  the files of clients created after the ACL setup
+  ([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+
 ## [0.13.5] — 2026-11-26
 
 ### 🇷🇺 Русский
@@ -1471,6 +1579,7 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
+[0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6
 [0.13.5]: https://github.com/ekuraev/awgram/compare/v0.13.4...v0.13.5
 [0.13.4]: https://github.com/ekuraev/awgram/compare/v0.13.3...v0.13.4
 [0.13.3]: https://github.com/ekuraev/awgram/compare/v0.13.2...v0.13.3
