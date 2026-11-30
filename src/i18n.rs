@@ -161,8 +161,8 @@ pub fn ask_custom_expiry(lang: Lang) -> String {
 }
 pub fn bad_expiry(lang: Lang) -> String {
     match lang {
-        Lang::Ru => "⚠️ Формат срока: Nh/Nd/Nw (например 10d).",
-        Lang::En => "⚠️ Duration format: Nh/Nd/Nw (e.g. 10d).",
+        Lang::Ru => "⚠️ Формат срока: Nh/Nd/Nw, число от 1 до 9999 без ведущего нуля (например 10d).",
+        Lang::En => "⚠️ Duration format: Nh/Nd/Nw, a number from 1 to 9999 without a leading zero (e.g. 10d).",
     }
     .to_string()
 }
@@ -2627,6 +2627,16 @@ mod tests {
             assert!(t.contains("v6.3.13"), "{t}");
             assert!(t.contains("awgram-setup"), "{t}");
         }
+    }
+
+    #[test]
+    fn bad_expiry_hint_mentions_leading_zero() {
+        // Срок с ведущим нулём бот отвергает сам (инсталлер с v6.4.0 его не принимает) —
+        // подсказка называет причину и допустимый диапазон.
+        assert!(bad_expiry(Lang::Ru).contains("ведущего нуля"));
+        assert!(bad_expiry(Lang::Ru).contains("от 1 до 9999"));
+        assert!(bad_expiry(Lang::En).contains("leading zero"));
+        assert!(bad_expiry(Lang::En).contains("from 1 to 9999"));
     }
 
     #[test]
