@@ -75,6 +75,18 @@ fn cap(yes: bool) -> u8 {
     }
 }
 
+/// Аварийный конверт (`ok:false`), которым manage-скрипт отвечает на отказ
+/// команды: причина уходит в журнал, наружу — ошибка операции (текст скрипта
+/// пользователю не показывается). `None`, если stdout — не аварийный конверт.
+fn envelope_failure(command: &str, out: &str) -> Option<crate::error::Error> {
+    let env = wire::try_error_envelope(out)?;
+    tracing::error!(command, error = %env.error, rc = env.rc, "аварийный конверт");
+    Some(crate::error::Error::ScriptFailed {
+        code: Some(env.rc),
+        stderr: env.error,
+    })
+}
+
 impl Vpn {
     pub fn from_config(cfg: &Config) -> Vpn {
         Vpn {
@@ -809,6 +821,13 @@ impl Vpn {
     /// угадывается как «новейший .tar.gz по mtime».
     pub async fn backup(&self) -> Result<BackupFile> {
         let (out, code) = run(&self.spec(), &["backup", "--json"]).await?;
+        // Отказ инсталлера (с v6.3.13 — занятый путь архива; раньше — ошибки
+        // mkdir/tar) приходит аварийным конвертом без `path`. Как BackupOut он
+        // разбирается с пустым path, прежний код падал на stat и выдавал
+        // «не удалось разобрать ответ» — причина гибла.
+        if let Some(e) = envelope_failure("backup", &out) {
+            return Err(e);
+        }
         if out.trim().is_empty() {
             return Err(crate::error::Error::ScriptFailed {
                 code: Some(code),
@@ -897,12 +916,8 @@ impl Vpn {
     /// и бот радостно покажет пользователю «всё сломано, но это норма».
     pub async fn check(&self) -> Result<wire::CheckReport> {
         let (out, _code) = run(&self.spec(), &["check", "--json"]).await?;
-        if let Some(env) = wire::try_error_envelope(&out) {
-            tracing::error!(error = ?env.error, rc = env.rc, "check: аварийный конверт");
-            return Err(crate::error::Error::ScriptFailed {
-                code: Some(env.rc),
-                stderr: env.error,
-            });
+        if let Some(e) = envelope_failure("check", &out) {
+            return Err(e);
         }
         wire::parse_check(&out).map_err(|e| crate::error::Error::Parse(e.to_string()))
     }
@@ -939,12 +954,8 @@ impl Vpn {
         }
         // Отказ приходит аварийным конвертом ok:false; без проверки он
         // разбирается в ModifyOut с пустыми полями и выглядит как успех.
-        if let Some(env) = wire::try_error_envelope(&out) {
-            tracing::error!(error = %env.error, rc = env.rc, "modify: аварийный конверт");
-            return Err(crate::error::Error::ScriptFailed {
-                code: Some(env.rc),
-                stderr: env.error,
-            });
+        if let Some(e) = envelope_failure("modify", &out) {
+            return Err(e);
         }
         wire::parse_modify(&out).map_err(|e| crate::error::Error::Parse(e.to_string()))
     }
@@ -1553,6 +1564,27 @@ echo '{{"command":"backup","ok":true,"path":"{}","size_bytes":7}}'
         assert_eq!(bf.name, "awg_backup_x.tar.gz");
         assert_eq!(bf.size, 7);
         assert!(bf.path.ends_with("awg_backup_x.tar.gz"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn backup_error_envelope_is_script_failure() {
+        // Инсталлер v6.3.13+: занятый путь архива — аварийный конверт без `path`.
+        // BackupOut разбирает его с пустым path, и прежний код падал на stat,
+        // выдавая «не удалось разобрать ответ» вместо причины.
+        // Код выхода — как у настоящего инсталлера: аварийный конверт и exit 1.
+        let stub = r#"#!/bin/sh
+echo '{"command":"backup","ok":false,"error":"Путь бэкапа уже занят: /root/awg/backups/awg_backup_x.tar.gz. Уберите этот файл или повторите позже.","rc":1}'
+exit 1
+"#;
+        let (_d, vpn) = vpn_with_script(stub);
+        match vpn.backup().await.unwrap_err() {
+            crate::error::Error::ScriptFailed { code, stderr } => {
+                assert_eq!(code, Some(1));
+                assert!(stderr.contains("Путь бэкапа уже занят"), "{stderr}");
+            }
+            other => panic!("expected ScriptFailed, got {other:?}"),
+        }
     }
 
     #[test]

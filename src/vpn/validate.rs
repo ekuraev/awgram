@@ -24,7 +24,9 @@ fn name_re() -> &'static Regex {
 
 fn expiry_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9]{1,4}[hdw]$").unwrap())
+    // Без ведущего нуля: инсталлер с v6.4.0 такой срок отвергает, а до v6.4.0
+    // читал его как восьмеричное (010d — 8 дней).
+    RE.get_or_init(|| Regex::new(r"^[1-9][0-9]{0,3}[hdw]$").unwrap())
 }
 
 pub fn validate_name(input: &str) -> Result<String, ValidateError> {
@@ -864,7 +866,9 @@ mod tests {
 
     #[test]
     fn rejects_bad_expiry() {
-        for bad in ["", "10", "d10", "10x", "1.5d", "10 d", "-5d", "10d;ls"] {
+        for bad in [
+            "", "10", "d10", "10x", "1.5d", "10 d", "-5d", "10d;ls", "07d", "010d", "0d", "10000d",
+        ] {
             assert_eq!(
                 validate_expiry(bad),
                 Err(ValidateError::BadExpiry),
