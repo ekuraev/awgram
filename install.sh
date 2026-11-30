@@ -96,10 +96,22 @@ MSG_RU[sum_paths]="Конфиг: %s | Токен: %s | Логи: journalctl -u a
 MSG_EN[sum_paths]="Config: %s | Token: %s | Logs: journalctl -u awgram -f | Manage: awgram-setup help"
 MSG_RU[err_sudoers]="Сгенерированный sudoers не прошёл visudo -c — файл не установлен"
 MSG_EN[err_sudoers]="Generated sudoers failed visudo -c — file not installed"
-MSG_RU[warn_no_cdir]="Каталог %s не существует — ACL не выставлен; после появления каталога: setfacl -R -m u:awgram:rx %s"
-MSG_EN[warn_no_cdir]="Directory %s does not exist — ACL not set; once it exists run: setfacl -R -m u:awgram:rx %s"
+MSG_RU[warn_no_cdir]="Каталог %s не существует — ACL не выставлен; после его появления повторите: sudo awgram-setup install --mode hardened"
+MSG_EN[warn_no_cdir]="Directory %s does not exist — ACL not set; once it exists rerun: sudo awgram-setup install --mode hardened"
 MSG_RU[warn_acl_failed]="Не удалось выставить ACL на %s (ФС без поддержки ACL?) — выдайте пользователю awgram доступ на чтение вручную: setfacl -R -m u:awgram:rx %s"
 MSG_EN[warn_acl_failed]="Failed to set ACL on %s (filesystem without ACL support?) — grant the awgram user read access manually: setfacl -R -m u:awgram:rx %s"
+MSG_RU[info_acl_parent]="ACL: u:%s:x на %s — проход к каталогу клиентов (без листинга)"
+MSG_EN[info_acl_parent]="ACL: u:%s:x on %s — traversal to the clients dir (no listing)"
+MSG_RU[warn_acl_parent]="Не удалось открыть проход через %s для пользователя %s — бот не доберётся до каталога клиентов. Вручную: setfacl -m u:%s:x %s"
+MSG_EN[warn_acl_parent]="Failed to grant traversal of %s to user %s — the bot cannot reach the clients dir. Run manually: setfacl -m u:%s:x %s"
+MSG_RU[warn_acl_failed_backups]="Не удалось выставить ACL на %s (ФС без поддержки ACL?) — вручную: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:r,g::-,o::- %s"
+MSG_EN[warn_acl_failed_backups]="Failed to set ACL on %s (filesystem without ACL support?) — run manually: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:r,g::-,o::- %s"
+MSG_RU[warn_installer_old]="Инсталлер %s старше v6.3.13: его архивы бэкапа создаются с chmod 600, и бот в hardened-режиме их не прочитает (bivlked/amneziawg-installer#256). Обновите инсталлер и повторите awgram-setup install --mode hardened."
+MSG_EN[warn_installer_old]="Installer %s is older than v6.3.13: its backup archives are created with chmod 600 and the bot cannot read them in hardened mode (bivlked/amneziawg-installer#256). Update the installer and rerun awgram-setup install --mode hardened."
+MSG_RU[warn_acl_failed_bot]="Не удалось выставить ACL на %s (ФС без поддержки ACL?) — вручную: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:rwx %s"
+MSG_EN[warn_acl_failed_bot]="Failed to set ACL on %s (filesystem without ACL support?) — run manually: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:rwx %s"
+MSG_RU[warn_dir_failed]="Не удалось создать каталог %s — проверьте права на родительский каталог и свободное место"
+MSG_EN[warn_dir_failed]="Failed to create directory %s — check the permissions of its parent and free disk space"
 MSG_RU[err_not_installed]="awgram не установлен — сначала выполните install"
 MSG_EN[err_not_installed]="awgram is not installed — run install first"
 MSG_RU[up_to_date]="Уже последняя версия: %s"
@@ -264,6 +276,14 @@ validate_path() { # $1=путь; 0 если безопасен для set_toml/�
 validate_token() { [[ "$TOKEN" =~ ^[A-Za-z0-9:_-]+$ ]]; }
 
 validate_abs() { case "$1" in /*) return 0 ;; *) return 1 ;; esac; }
+
+version_lt() { # 0, если $1 строго меньше $2 по компонентам (6.3.9 < 6.3.10, 6.9.0 < 6.10.0)
+  local first
+  [ -n "$1" ] && [ -n "$2" ] || return 1 # пустой операнд — не версия
+  [ "$1" != "$2" ] || return 1
+  first="$(printf '%s\n%s\n' "$1" "$2" | sort -V)"
+  [ "${first%%$'\n'*}" = "$1" ]
+}
 
 validate_script_path() { # полная проверка MANAGE_SCRIPT; die при нарушении
   validate_path "$MANAGE_SCRIPT" || die err_bad_path "$MANAGE_SCRIPT"
@@ -776,7 +796,8 @@ awgram-setup uninstall — удалить бота
     токен и admin_ids.
 
 Не трогает: AmneziaWG, клиентов и их конфиги, бэкапы бота в
-<каталог клиентов>/backups/awgram, ACL на каталоге клиентов.
+<каталог клиентов>/backups/awgram, ACL на каталоге клиентов и его
+родительских каталогах.
 
 Флаги:
   --purge               удалить также конфиг, токен и данные бота
@@ -922,7 +943,8 @@ Config, token and the bot's data (/etc/awgram, /var/lib/awgram):
     and admin_ids from them.
 
 Left alone: AmneziaWG, the clients and their configs, the bot's backups in
-<clients dir>/backups/awgram, ACLs on the clients dir.
+<clients dir>/backups/awgram, ACLs on the clients dir and its parent
+directories.
 
 Flags:
   --purge               also remove the config, the token and the bot's data
@@ -1012,6 +1034,90 @@ migrate_state() { # при смене root<->hardened переносит state.j
   fi
 }
 
+# hardened-режим зависит от прав на файлы: сервис читает то, что создал root.
+# chmod на существующем файле или каталоге с ACL пересчитывает маску и гасит
+# именованные записи — по этой причине инсталлер с v6.3.13 не делает chmod
+# после tar (bivlked/amneziawg-installer#256). Поэтому существующие каталоги
+# установщик не трогает: режим 700 получает только новый каталог (очищенный
+# от унаследованных ACL), а ACL выставляется после — сверху вниз.
+make_dir_700() { # $1=каталог; новый каталог получает чистый режим 700; 1 — не удалось создать
+  [ -d "$1" ] && return 0
+  mkdir -p "$1" 2>/dev/null || return 1
+  # Родитель с default ACL навязывает новому каталогу свои записи; для
+  # каталога, который обещан как 700, они лишние — снимаем.
+  setfacl -b "$1" 2>/dev/null || true
+  chmod 700 "$1" 2>/dev/null || true
+}
+
+setup_acl() {
+  local bd="$CLIENTS_DIR/backups" sub="$CLIENTS_DIR/backups/awgram" p i
+  local -a up=()
+  if [ -d "$CLIENTS_DIR" ]; then
+    # Проход по каталогам выше clients_dir. Без x на любом из них (обычно это
+    # /root с режимом 700) сервис не доберётся ни до клиентов, ни до архивов,
+    # какие бы ACL ни стояли ниже. Идём сверху вниз: test -x от имени сервиса
+    # проверяет весь путь, и пока закрыт внешний каталог, про внутренний не
+    # узнать, нужен ли ему свой проход. Где «другие» и так проходят, ничего
+    # не нужно; иначе спрашиваем у ядра — так учитываются и режим каталога,
+    # и уже выданные ACL.
+    p="$CLIENTS_DIR"
+    while [ "$p" != "/" ]; do
+      p="$(dirname "$p")"
+      up+=("$p")
+    done
+    for ((i=${#up[@]}-1; i>=0; i--)); do
+      p="${up[i]}"
+      [ -n "$(find "$p" -maxdepth 0 -perm /o=x 2>/dev/null)" ] && continue
+      if ! runuser -u "$SVC_USER" -- test -x "$p" 2>/dev/null; then
+        if setfacl -m "u:$SVC_USER:x" "$p" 2>/dev/null; then
+          info info_acl_parent "$SVC_USER" "$p"
+        else
+          warn warn_acl_parent "$p" "$SVC_USER" "$SVC_USER" "$p"
+        fi
+      fi
+    done
+    # Файлы клиентов: чтение существующих и наследование для новых — как раньше.
+    { setfacl -R -m "u:$SVC_USER:rx" "$CLIENTS_DIR" \
+        && setfacl -R -d -m "u:$SVC_USER:rx" "$CLIENTS_DIR"; } 2>/dev/null \
+      || warn warn_acl_failed "$CLIENTS_DIR" "$CLIENTS_DIR"
+  else
+    warn warn_no_cdir "$CLIENTS_DIR"
+  fi
+  # Архивы инсталлера (awg_backup_*.tar.gz): создаёт root, читает бот. С v6.3.13
+  # архив рождается под umask 077 без chmod, и права на нём задаёт default ACL
+  # этого каталога. rwx, а не rx: после упаковки бот удаляет архив из backups/.
+  # g::- и o::- в default обязательны: при default ACL umask не действует, tar
+  # создаёт файл с 0666 — на каталоге не 700 архив с ключами ушёл бы в чтение всем.
+  if make_dir_700 "$bd"; then
+    { setfacl -m "u:$SVC_USER:rwx" "$bd" \
+        && setfacl -d -m "u:$SVC_USER:r,g::-,o::-" "$bd"; } 2>/dev/null \
+      || warn warn_acl_failed_backups "$bd" "$SVC_USER" "$bd" "$SVC_USER" "$bd"
+  else
+    warn warn_dir_failed "$bd"
+  fi
+  # Бандлы бота: пишет и удаляет их сам сервис.
+  if make_dir_700 "$sub"; then
+    { setfacl -m "u:$SVC_USER:rwx" "$sub" \
+        && setfacl -d -m "u:$SVC_USER:rwx" "$sub"; } 2>/dev/null \
+      || warn warn_acl_failed_bot "$sub" "$SVC_USER" "$sub" "$SVC_USER" "$sub"
+  else
+    warn warn_dir_failed "$sub"
+  fi
+}
+
+warn_if_installer_old() { # архив бэкапа читает сервис — это работает с инсталлера v6.3.13
+  local ver
+  [ -f "$MANAGE_SCRIPT" ] || return 0
+  # Без конвейера с head: под pipefail SIGPIPE в $() оборвал бы установку;
+  # отказ sed тоже не должен прерывать установку — предупреждение не блокирует
+  ver="$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)"$/\1/p' "$MANAGE_SCRIPT")" || return 0
+  ver="${ver%%$'\n'*}"
+  [ -n "$ver" ] || return 0
+  version_lt "$ver" "6.3.13" || return 0
+  warn warn_installer_old "$ver"
+  return 0
+}
+
 setup_hardened() {
   if ! id -u "$SVC_USER" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER" 2>/dev/null \
@@ -1024,19 +1130,8 @@ setup_hardened() {
   install -d -o "$SVC_USER" -g "$SVC_USER" -m 750 "$STATE_DIR"
   check_script_perms
   write_sudoers
-  if [ -d "$CLIENTS_DIR" ]; then
-    { setfacl -R -m "u:$SVC_USER:rx" "$CLIENTS_DIR" \
-        && setfacl -R -d -m "u:$SVC_USER:rx" "$CLIENTS_DIR"; } 2>/dev/null \
-      || warn warn_acl_failed "$CLIENTS_DIR" "$CLIENTS_DIR"
-  else
-    warn warn_no_cdir "$CLIENTS_DIR" "$CLIENTS_DIR"
-  fi
-  # Бот пишет бандлы в backups/awgram и удаляет старые — нужен rwx на оба каталога.
-  # Архивы самого инсталлера (chmod 600) для awgram нечитаемы — см. README.
-  install -d -m 700 "$CLIENTS_DIR/backups" "$CLIENTS_DIR/backups/awgram" 2>/dev/null || true
-  { setfacl -m "u:$SVC_USER:rwx" "$CLIENTS_DIR/backups" "$CLIENTS_DIR/backups/awgram" \
-      && setfacl -d -m "u:$SVC_USER:rwx" "$CLIENTS_DIR/backups/awgram"; } 2>/dev/null \
-    || warn warn_acl_failed "$CLIENTS_DIR/backups" "$CLIENTS_DIR/backups"
+  setup_acl
+  warn_if_installer_old
 }
 
 # ---------- заглушки (заменяются задачами 6-8) ----------

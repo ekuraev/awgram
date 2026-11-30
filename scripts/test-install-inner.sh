@@ -6,6 +6,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p /root/awg
 printf '#!/bin/sh\necho ok\n' > /root/awg/manage_amneziawg.sh
 chmod +x /root/awg/manage_amneziawg.sh
+# клиентский файл, как его оставляет инсталлер: владелец root, режим 600
+printf 'key' > /root/awg/alice.conf; chmod 600 /root/awg/alice.conf
 printf '#!/bin/sh\necho awgram-stub\n' > /tmp/fakebin; chmod +x /tmp/fakebin
 
 # --- сценарий 1: root install (без сети GitHub, без systemd) ---
@@ -28,8 +30,13 @@ grep -q '^VERSION=local$' /etc/awgram/setup.conf || fail "version persisted"
 grep -q '^User=' /etc/systemd/system/awgram.service && fail "root unit must not have User="
 
 # --- сценарий 2: hardened reinstall поверх root-установки ---
-bash /repo/install.sh install --yes --lang en --mode hardened \
-  --token T2 --admins 5 --binary-file /tmp/fakebin --no-systemd
+# /root — 700, как на настоящем сервере: hardened-режим должен открыть через
+# него проход (u:awgram:x), иначе сервис не добирается до /root/awg
+chmod 700 /root
+hard_out="$(bash /repo/install.sh install --yes --lang en --mode hardened \
+  --token T2 --admins 5 --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$hard_out"; fail "hardened install failed"; }
+grep -q 'ACL: u:awgram:x on /root —' <<<"$hard_out" || fail "no info line for granted traversal"
 id awgram >/dev/null 2>&1 || fail "hardened user"
 [ -f /etc/sudoers.d/awgram ] || fail "sudoers file"
 visudo -c -f /etc/sudoers.d/awgram >/dev/null || fail "sudoers invalid"
@@ -38,20 +45,114 @@ grep -q 'awgram ALL=(root) NOPASSWD: /root/awg/manage_amneziawg.sh' /etc/sudoers
 grep -q '^User=awgram$' /etc/systemd/system/awgram.service || fail "unit User="
 grep -q '^sudo_prefix   = "sudo"$' /etc/awgram/config.toml || fail "sudo_prefix hardened"
 grep -q '^AWGRAM_TOKEN=T2$' /etc/awgram/env || fail "token updated"
+# hardened: сервис проходит /root; на /root/awg — чтение существующих файлов и наследование
+su -s /bin/sh awgram -c 'test -x /root' >/dev/null 2>&1 || fail "awgram cannot traverse /root"
+grep -qx 'user:awgram:--x' <<<"$(getfacl /root 2>/dev/null)" || fail "acl traversal on /root"
 acl_out="$(getfacl /root/awg 2>/dev/null)"
-grep -q '^user:awgram:r-x' <<<"$acl_out" || fail "acl"
-grep -q '^default:user:awgram:r-x' <<<"$acl_out" || fail "default acl"
+grep -qx 'user:awgram:r-x' <<<"$acl_out" || fail "acl"
+grep -qx 'default:user:awgram:r-x' <<<"$acl_out" || fail "default acl"
+# запись в getfacl может стоять и с погасшей маской — проверяем реальным чтением
+su -s /bin/sh awgram -c 'cat /root/awg/alice.conf' >/dev/null 2>&1 \
+  || fail "existing client file unreadable by awgram (ACL mask dead?)"
 # --- Critical 1: config/state доступны User=awgram в hardened ---
 [ "$(stat -c %U:%G /etc/awgram/config.toml)" = "root:awgram" ] || fail "config.toml owner"
 su -s /bin/sh awgram -c 'cat /etc/awgram/config.toml' >/dev/null || fail "config unreadable by awgram"
 su -s /bin/sh awgram -c 'touch /var/lib/awgram/state.json' || fail "state dir unwritable"
 grep -q '^state_file = "/var/lib/awgram/state.json"$' /etc/awgram/config.toml || fail "state_file hardened path"
 # --yes-переустановка без --mode не должна терять hardened
-bash /repo/install.sh install --yes \
-  --token T3 --admins 7 --binary-file /tmp/fakebin --no-systemd
+re_out="$(bash /repo/install.sh install --yes \
+  --token T3 --admins 7 --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$re_out"; fail "reinstall failed"; }
+grep -q 'ACL: u:awgram:x on /root —' <<<"$re_out" && fail "traversal must not be re-granted on reinstall"
 grep -q '^MODE=hardened$' /etc/awgram/setup.conf || fail "mode lost on --yes reinstall"
 grep -q '^User=awgram$' /etc/systemd/system/awgram.service || fail "unit user lost"
 grep -q '^sudo_prefix   = "sudo"$' /etc/awgram/config.toml || fail "sudo_prefix lost"
+
+# --- сценарий 2e: backups/ не существовал до установки — каталог и default ACL
+# на нём создаёт setup_acl; архив инсталлера (umask 077, как в v6.3.13) читается
+# сервисом и закрыт для остальных ---
+acl_bd="$(getfacl /root/awg/backups 2>/dev/null)"
+grep -qx 'user:awgram:rwx' <<<"$acl_bd" || fail "acl on backups"
+grep -qx 'default:user:awgram:r--' <<<"$acl_bd" || fail "backups/ created without default ACL for awgram"
+grep -qx 'default:group::---' <<<"$acl_bd" || fail "default group on backups must be empty"
+grep -qx 'default:other::---' <<<"$acl_bd" || fail "default other on backups must be empty"
+grep -qx 'other::---' <<<"$acl_bd" || fail "backups/ must be created with mode 700"
+grep -qx 'group::---' <<<"$acl_bd" || fail "backups/ must be created without inherited group access"
+acl_sub="$(getfacl /root/awg/backups/awgram 2>/dev/null)"
+grep -qx 'user:awgram:rwx' <<<"$acl_sub" || fail "acl on backups/awgram"
+grep -qx 'default:user:awgram:rwx' <<<"$acl_sub" || fail "default acl on backups/awgram"
+( umask 077; tar -czf /root/awg/backups/awg_backup_test.tar.gz -C /root/awg manage_amneziawg.sh )
+su -s /bin/sh awgram -c 'cat /root/awg/backups/awg_backup_test.tar.gz' >/dev/null 2>&1 \
+  || fail "installer archive unreadable by awgram"
+grep -qx 'other::---' <<<"$(getfacl /root/awg/backups/awg_backup_test.tar.gz 2>/dev/null)" \
+  || fail "installer archive must not be readable by others"
+rm -f /root/awg/backups/awg_backup_test.tar.gz
+
+# --- сценарий 2f: режим существующего backups/ не трогается, default ACL всё равно закрытый ---
+rm -rf /root/awg/backups
+mkdir -m 755 /root/awg/backups
+bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd
+acl_bd="$(getfacl /root/awg/backups 2>/dev/null)"
+grep -qx 'other::r-x' <<<"$acl_bd" || fail "mode of existing backups/ must not be forced to 700"
+grep -qx 'user:awgram:rwx' <<<"$acl_bd" || fail "acl on existing backups"
+grep -qx 'default:user:awgram:r--' <<<"$acl_bd" || fail "default acl on existing backups"
+grep -qx 'default:group::---' <<<"$acl_bd" || fail "default group on existing backups must be empty"
+grep -qx 'default:other::---' <<<"$acl_bd" || fail "default other on existing backups must be empty"
+( umask 077; tar -czf /root/awg/backups/awg_backup_755.tar.gz -C /root/awg manage_amneziawg.sh )
+grep -qx 'other::---' <<<"$(getfacl /root/awg/backups/awg_backup_755.tar.gz 2>/dev/null)" \
+  || fail "archive in a 755 backups/ must not be readable by others"
+su -s /bin/sh awgram -c 'cat /root/awg/backups/awg_backup_755.tar.gz' >/dev/null 2>&1 \
+  || fail "archive in a 755 backups/ must be readable by awgram"
+rm -f /root/awg/backups/awg_backup_755.tar.gz
+# возвращаем обычное состояние (свежий backups/ с режимом 700) для следующих сценариев
+rm -rf /root/awg/backups
+bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd
+grep -qx 'other::---' <<<"$(getfacl /root/awg/backups 2>/dev/null)" \
+  || fail "fixture restore: backups/ must be back to mode 700"
+
+# --- сценарий 2h: два закрытых родительских каталога — проход выдаётся только внешнему ---
+# над каталогом клиентов /t/a/b/c лежат /t/a (700) и /t/a/b (750 root:awgram):
+# внутренний сервис и так проходит через группу, отдельная запись ему не нужна;
+# повторный запуск ничего не выдаёт
+install -d -m 755 /t
+install -d -m 700 /t/a
+install -d -g awgram -m 750 /t/a/b
+install -d -m 755 /t/a/b/c
+sed '$d' /repo/install.sh > /tmp/awgram-funcs.sh
+walk_out="$(bash -c 'source /tmp/awgram-funcs.sh; SVC_USER=awgram; CLIENTS_DIR=/t/a/b/c; UI_LANG=en; setup_acl' 2>&1)" \
+  || { printf '%s\n' "$walk_out"; fail "setup_acl run failed"; }
+grep -q 'ACL: u:awgram:x on /t/a —' <<<"$walk_out" || fail "outer restricted ancestor must get traversal"
+grep -q 'ACL: u:awgram:x on /t/a/b' <<<"$walk_out" && fail "inner ancestor traversable via group must not get a redundant grant"
+walk2_out="$(bash -c 'source /tmp/awgram-funcs.sh; SVC_USER=awgram; CLIENTS_DIR=/t/a/b/c; UI_LANG=en; setup_acl' 2>&1)" \
+  || { printf '%s\n' "$walk2_out"; fail "second setup_acl run failed"; }
+grep -q 'ACL: u:awgram:x on /t' <<<"$walk2_out" && fail "second setup_acl run must not grant traversal again"
+rm -rf /t
+
+# --- сценарий 2g: hardened + инсталлер старше v6.3.13 — предупреждение ---
+printf '#!/bin/sh\nSCRIPT_VERSION="6.3.12"\necho ok\n' > /root/awg/manage_amneziawg.sh
+chmod +x /root/awg/manage_amneziawg.sh
+old_out="$(bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$old_out"; fail "install with the v6.3.12 stub failed"; }
+grep -q 'older than v6.3.13' <<<"$old_out" || fail "no warning for installer older than v6.3.13 in hardened mode"
+sed -i 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="6.3.13"/' /root/awg/manage_amneziawg.sh
+new_out="$(bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$new_out"; fail "install with the v6.3.13 stub failed"; }
+grep -q 'older than v6.3.13' <<<"$new_out" && fail "warning shown for installer v6.3.13"
+
+# --- сценарий 2i: установщик инсталлера погасил ACL (chmod 700 каталога клиентов,
+# chmod 600 файлов) — запись остаётся в getfacl, но не действует; повторная
+# установка awgram-setup пересчитывает маску ---
+chmod 700 /root/awg
+chmod 600 /root/awg/alice.conf
+grep -q '^user:awgram:r-x' <<<"$(getfacl /root/awg 2>/dev/null)" \
+  || fail "2i precondition: the awgram entry must still be listed after chmod"
+grep -qx 'user:awgram:r-x' <<<"$(getfacl /root/awg 2>/dev/null)" \
+  && fail "2i: a whole-line match must reject an entry with a dead mask"
+su -s /bin/sh awgram -c 'cat /root/awg/alice.conf' >/dev/null 2>&1 \
+  && fail "2i: after chmod 700 on clients_dir the client file must be unreadable"
+bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd
+su -s /bin/sh awgram -c 'cat /root/awg/alice.conf' >/dev/null 2>&1 \
+  || fail "2i: reinstall must revive the ACL (client file unreadable by awgram)"
 
 # --- сценарий 2b: --yes-переустановка БЕЗ --admins берёт admin_ids из config.toml ---
 echo '# canary-edit' >> /etc/awgram/config.toml
@@ -108,7 +209,13 @@ grep -qi 'hardened' <<<"$status_out" || fail "status mode"
 # --- сценарий 5b: переключение hardened→root мигрирует state.json ---
 echo '{"canary":1}' > /var/lib/awgram/state.json
 chown awgram:awgram /var/lib/awgram/state.json
-bash /repo/install.sh install --yes --mode root --binary-file /tmp/fakebin --no-systemd
+# предупреждение об инсталлере старше v6.3.13 — только в hardened, в root его нет
+sed -i 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="6.3.12"/' /root/awg/manage_amneziawg.sh
+grep -q '^SCRIPT_VERSION="6.3.12"$' /root/awg/manage_amneziawg.sh \
+  || fail "5b precondition: stub must carry SCRIPT_VERSION 6.3.12"
+root_out="$(bash /repo/install.sh install --yes --mode root --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$root_out"; fail "switch to root mode failed"; }
+grep -q 'older than v6.3.13' <<<"$root_out" && fail "installer warning must be hardened-only"
 [ -f /etc/awgram/state.json ] || fail "state not migrated to /etc/awgram"
 grep -q '"canary":1' /etc/awgram/state.json || fail "migrated state content"
 [ ! -e /var/lib/awgram/state.json ] || fail "old state file left behind"
@@ -135,6 +242,9 @@ grep -q -- '--channel' <<<"$help_out" || fail "help lacks --channel"
 help_un="$(bash /repo/install.sh help uninstall --lang en)"
 grep -q -- '--purge' <<<"$help_un" || fail "help uninstall lacks --purge"
 grep -q 'backups/awgram' <<<"$help_un" || fail "help uninstall lacks what is left alone"
+grep -q 'parent' <<<"$help_un" || fail "help uninstall must mention ACLs on parent dirs"
+grep -q 'родительских' <<<"$(bash /repo/install.sh help uninstall --lang ru)" \
+  || fail "help uninstall --lang ru must mention parent dirs"
 grep -q -- '--channel' <<<"$help_un" && fail "help uninstall must not be the general help"
 grep -q 'Удаляет' <<<"$help_un" && fail "help uninstall --lang en must be English only"
 # язык установки (setup.conf: LANG=en) без --lang
@@ -199,11 +309,23 @@ rm -f /usr/local/bin/systemctl /usr/local/bin/journalctl
 /usr/local/bin/awgram-setup uninstall --yes --purge --no-systemd
 [ ! -e /etc/awgram ] || fail "cleanup after scenario 7"
 
-# --- сценарий 8: юниты канального фильтра (без сети) ---
+# --- сценарий 8: юниты канального фильтра и сравнения версий (без сети) ---
 # main "$@" — последняя строка install.sh; отрезаем её и сорсим только функции
 sed '$d' /repo/install.sh > /tmp/install-funcs.sh
 # shellcheck disable=SC1091
 source /tmp/install-funcs.sh
+version_lt 6.3.12 6.3.13 || fail "version_lt: 6.3.12 < 6.3.13"
+version_lt 5.21.0 6.3.13 || fail "version_lt: 5.21.0 < 6.3.13"
+version_lt 6.3.9 6.3.10 || fail "version_lt: 6.3.9 < 6.3.10 (числом, не лексикографически)"
+version_lt 5.99.0 6.0.0 || fail "version_lt: 5.99.0 < 6.0.0"
+version_lt 6.3.13 6.3.13 && fail "version_lt: равные версии — не «меньше»"
+version_lt 6.4.0 6.3.13 && fail "version_lt: 6.4.0 не меньше 6.3.13"
+version_lt 6.9.0 6.10.0 || fail "version_lt: 6.9.0 < 6.10.0 (числом в среднем компоненте)"
+version_lt "" 6.3.13 && fail "version_lt: пустая версия — не «меньше»"
+# warn_no_cdir: совет один и в одной строке — повторить установку в hardened-режиме
+cdir_out="$(bash -c 'source /tmp/install-funcs.sh; UI_LANG=en; warn warn_no_cdir /nonexistent' 2>&1)"
+[ "$(grep -c 'sudo awgram-setup install --mode hardened' <<<"$cdir_out")" = "1" ] \
+  || fail "warn_no_cdir must print the reinstall advice exactly once"
 tag_matches_channel v0.6.0 stable          || fail "stable tag must match stable"
 tag_matches_channel v0.6.0 rc              || fail "stable tag must match rc"
 tag_matches_channel v0.7.0-rc.1 stable     && fail "rc tag must not match stable"

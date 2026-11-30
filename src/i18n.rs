@@ -1493,10 +1493,10 @@ pub fn error_text(lang: Lang, err: &Error) -> String {
         }
         (_, Error::BackupInvalid(e)) => return format!("⚠️ {}", format_error(lang, e)),
         (Lang::Ru, Error::BackupUnreadable(_)) => {
-            "❌ Архив бэкапа недоступен для чтения. В hardened-режиме нужен доступ пользователя awgram к backups/ — см. README."
+            "❌ Архив бэкапа недоступен для чтения. В hardened-режиме нужны права, которые выставляет awgram-setup, и инсталлер не ниже v6.3.13: обновите инсталлер и повторите sudo awgram-setup install --mode hardened. Подробности — в docs/operations.md."
         }
         (Lang::En, Error::BackupUnreadable(_)) => {
-            "❌ The backup archive isn't readable. In hardened mode the awgram user needs access to backups/ — see README."
+            "❌ The backup archive isn't readable. In hardened mode the bot needs the access granted by awgram-setup and installer v6.3.13 or newer: update the installer and rerun sudo awgram-setup install --mode hardened. Details are in docs/operations.en.md."
         }
         (_, Error::BackupNotFound) => return backup_not_found(lang),
         (Lang::Ru, Error::BackupNoSpace { need, free }) => {
@@ -2615,6 +2615,17 @@ mod tests {
             );
             assert!(too_large.contains("30.0 MB"), "{too_large}");
             assert!(!error_text(l, &Error::BackupUnreadable("p".into())).is_empty());
+        }
+    }
+
+    #[test]
+    fn backup_unreadable_hint_names_installer_version() {
+        // В hardened-режиме архив читается только с инсталлера v6.3.13+ и при ACL
+        // от awgram-setup — подсказка называет обе причины.
+        for l in [Lang::Ru, Lang::En] {
+            let t = error_text(l, &Error::BackupUnreadable("p".into()));
+            assert!(t.contains("v6.3.13"), "{t}");
+            assert!(t.contains("awgram-setup"), "{t}");
         }
     }
 
