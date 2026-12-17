@@ -53,6 +53,8 @@ pub struct Vpn {
     /// Команды и операторы, которые умеет инсталлер, из той же справки.
     /// Заполняется только успешным `--help`, сбой не кэшируется.
     caps: tokio::sync::OnceCell<InstallerCaps>,
+    /// Момент последнего неудачного чтения `--help` (отрицательный кэш `caps()`).
+    caps_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// Общая блокировка реестра клиентов: изменяющие операции и сборщик
     /// статистики не должны идти по скрипту одновременно.
     roster: tokio::sync::Mutex<()>,
@@ -154,12 +156,29 @@ fn envelope_failure(command: &str, out: &str) -> Option<crate::error::Error> {
 /// порта и адреса выхода перезапускают сервис и перевыпускают файлы клиентов.
 pub const LONG_OP_TIMEOUT_SECS: u64 = 1200;
 
+/// Через сколько секунд после неудачного `--help` `caps()` пробует снова.
+const CAPS_RETRY_SECS: u64 = 60;
+
+/// Пора ли перечитывать справку: сбоя не было или окно ожидания истекло.
+fn caps_probe_due(
+    failed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> bool {
+    failed_at.is_none_or(|t| now.saturating_duration_since(t) >= window)
+}
+
 /// Операция над сроком клиента; строка срока уже прошла `validate_expiry`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExpiryOp {
     Set(String),
     Extend(String),
     Clear,
+}
+
+/// Таймаут `block-ru <op>`: все операции долгие (`off` ждёт flock до 120 с).
+fn block_ru_timeout(_op: BlockRuOp) -> u64 {
+    LONG_OP_TIMEOUT_SECS
 }
 
 /// Подкоманда `block-ru` с изменением состояния.
@@ -241,6 +260,7 @@ impl Vpn {
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         }
     }
@@ -382,11 +402,24 @@ impl Vpn {
             .is_ok()
     }
 
-    /// Возможности инсталлера из `--help`. Кэш заполняется только успешной
-    /// справкой; при сбое — `InstallerCaps::default()` без кэширования.
+    /// Возможности инсталлера из `--help`. Успешная справка кэшируется
+    /// навсегда; после сбоя `--help` не перечитывается `CAPS_RETRY_SECS`
+    /// секунд, всё это время — `InstallerCaps::default()`.
     pub async fn caps(&self) -> InstallerCaps {
         if self.caps.get().is_none() {
-            self.probe_help().await;
+            let due = caps_probe_due(
+                *self.caps_failed_at.lock().unwrap(),
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(CAPS_RETRY_SECS),
+            );
+            if due {
+                self.probe_help().await;
+                *self.caps_failed_at.lock().unwrap() = if self.caps.get().is_none() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+            }
         }
         self.caps.get().cloned().unwrap_or_default()
     }
@@ -1171,13 +1204,14 @@ impl Vpn {
             .await
     }
 
-    /// Включает, выключает или обновляет запрет; `on`/`update` качают список — долгий таймаут.
+    /// Включает, выключает или обновляет запрет; все операции долгие: `on`/`update` качают список, `off` может ждать flock до 120 с.
     pub async fn block_ru(&self, op: BlockRuOp) -> Result<wire::BlockRuOut> {
-        let (sub, timeout) = match op {
-            BlockRuOp::On => ("on", LONG_OP_TIMEOUT_SECS),
-            BlockRuOp::Update => ("update", LONG_OP_TIMEOUT_SECS),
-            BlockRuOp::Off => ("off", self.timeout_secs),
+        let sub = match op {
+            BlockRuOp::On => "on",
+            BlockRuOp::Update => "update",
+            BlockRuOp::Off => "off",
         };
+        let timeout = block_ru_timeout(op);
         let args = ["block-ru", sub, "--json", "--yes"];
         self.run_json(timeout, "block-ru", &args, None).await
     }
@@ -1378,6 +1412,7 @@ impl Vpn {
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         }
     }
@@ -1407,6 +1442,7 @@ mod tests {
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         };
         (dir, vpn)
@@ -1469,12 +1505,34 @@ mod tests {
         );
         std::fs::write(&vpn.script, body).unwrap();
         assert_eq!(vpn.caps().await, InstallerCaps::default());
+        // Отрицательный кэш: сразу после сбоя справка не читается заново.
         std::fs::write(&flag, "").unwrap();
+        assert_eq!(vpn.caps().await, InstallerCaps::default());
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+        // Окно истекло (имитируем, не засыпая на минуту).
+        *vpn.caps_failed_at.lock().unwrap() = None;
         assert!(vpn.caps().await.rename);
         let before = std::fs::read_to_string(&count).unwrap();
         assert!(vpn.caps().await.rename);
         assert_eq!(std::fs::read_to_string(&count).unwrap(), before);
         assert_eq!(before.lines().count(), 2);
+    }
+
+    #[test]
+    fn caps_probe_due_respects_window() {
+        use std::time::{Duration, Instant};
+        let w = Duration::from_secs(60);
+        let t0 = Instant::now();
+        assert!(caps_probe_due(None, t0, w));
+        assert!(!caps_probe_due(Some(t0), t0 + Duration::from_secs(59), w));
+        assert!(caps_probe_due(Some(t0), t0 + Duration::from_secs(60), w));
+    }
+
+    #[test]
+    fn block_ru_all_ops_use_long_timeout() {
+        assert_eq!(block_ru_timeout(BlockRuOp::On), LONG_OP_TIMEOUT_SECS);
+        assert_eq!(block_ru_timeout(BlockRuOp::Update), LONG_OP_TIMEOUT_SECS);
+        assert_eq!(block_ru_timeout(BlockRuOp::Off), LONG_OP_TIMEOUT_SECS);
     }
 
     #[tokio::test]
@@ -1642,6 +1700,7 @@ echo '{{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn.add("alice", None, false).await.unwrap();
@@ -1675,6 +1734,7 @@ echo '{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn.add("alice", None, false).await.unwrap();
@@ -2473,6 +2533,7 @@ echo '{{"command":"add","ok":true,"added":2,"failed":1,"applied":true,"results":
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
             caps: tokio::sync::OnceCell::new(),
+            caps_failed_at: std::sync::Mutex::new(None),
             roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn

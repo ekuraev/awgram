@@ -47,7 +47,7 @@ tangible on budget VPS hosts.
   LAN. When the
   installer supports `add --allowed-ips`, the routes are set by the same call
   that creates the client, otherwise by a separate edit right after it.
-- ✏️ **Rename** a client and ⏳ **edit its expiry** (extend or clear) without
+- ✏️ **Rename** a client and ⏳ **edit its expiry** (extend, set from today, or clear) without
   new keys; history, traffic and group are kept. Owner and group admin (own
   group).
 - ⚙️ **Modify client parameters**: Keepalive, DNS, AllowedIPs, Endpoint.
@@ -168,7 +168,9 @@ and depends directly on its `--json` interface.
 - Subcommands: `add`, `remove`, `list`, `stats`, `regen`, `modify`, `backup`,
   `restore`, `check`, `restart`, `repair-module` — all with `--json`; plus
   `diagnose` as plain text, whose report the bot shows as is; `rename`,
-  `expiry`, `block-ru`, `port`, `exit-ip` are detected from the script's help.
+  `expiry`, `block-ru`, `port`, `exit-ip` are detected from the script's help
+  (read once per process: after upgrading the installer run
+  `systemctl restart awgram`).
 - The optional `add --allowed-ips` (installer v5.32.0 and newer) is detected
   from the script's help rather than its version; without it the `add` +
   `modify` path is used.

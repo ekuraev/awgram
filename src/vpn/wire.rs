@@ -264,7 +264,7 @@ pub struct CheckReport {
     /// `"unreadable"`, когда `protocol` — `null` из-за нечитаемого маркера.
     #[serde(default)]
     pub protocol_error: Option<String>,
-    /// Адрес входа, который инсталлер отдаёт клиентам (v6.8.0+); `null` — не определён.
+    /// Адрес входа, который инсталлер отдаёт клиентам (v6.5.0+); `null` — не определён.
     #[serde(default)]
     pub endpoint: Option<String>,
     /// Заданный адрес выхода (`exit-ip`); `null` — выход через адрес по умолчанию.
