@@ -3,6 +3,97 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning — [SemVer](https://semver.org/).
 
+## [0.14.0] — 2026-12-18
+
+### 🇷🇺 Русский
+
+#### ✨ Добавлено
+
+- **Переименование клиента** (`manage rename`, инсталлер v6.5.0+). Кнопка
+  «✏️ Переименовать» в карточке клиента — у владельца и у группового админа
+  для клиентов своей группы. Имя проходит те же правила, что при создании
+  (при включённом слаге добавляется новый). Трафик, группа и «История»
+  переходят к новому имени. Если в базе бота осталась запись удалённого
+  клиента с тем же именем, она уходит в архив `имя#id` и к переименованному
+  не прилипает. Переименование и сборщик статистики не пересекаются: на это
+  время они держат общую блокировку.
+- **Срок существующего клиента** (`manage expiry`, v6.4.0+). Кнопка
+  «⏳ Срок» в карточке: продлить, задать от сегодня (7/30/90/180 дней), свой
+  срок, снять. Ключи не меняются, конфиг заново импортировать не нужно.
+  Права те же, что у переименования.
+- **Раздел «🌐 Сеть»** (только владелец): запрет выхода клиентов на
+  российские адреса (`block-ru on|off|update`, v6.3.10+), смена порта
+  сервера (`port`) и адрес выхода (`exit-ip`). Каждое действие — с
+  подтверждением; перед сменой порта бот предупреждает, что все клиенты
+  будут перевыпущены и новый порт нужно открыть в файрволе провайдера.
+  Долгие операции идут в фоне (до 20 минут), одновременно — одна; если при
+  смене порта часть клиентов не перевыпустилась, бот предлагает
+  «Перевыпустить всех».
+- **Проверка сервера** показывает адрес входа, адрес выхода (инсталлер
+  v6.5.0+) и состояние запрета РФ (v6.7.0+).
+- **Диагностика с профилем оператора** (`diagnose --carrier`): список
+  операторов берётся из справки скрипта.
+- При имени клиента длиннее 15 символов бот предупреждает, что приложение
+  AmneziaWG на Android такой файл не импортирует — при создании и
+  переименовании.
+
+#### 🔧 Изменено
+
+- Каждая новая кнопка появляется, только если команду знает установленный
+  `manage_amneziawg.sh` (проверка по его `--help`); минимальная версия
+  инсталлера по-прежнему v5.21.0. Возможности читаются один раз за жизнь
+  процесса: **после обновления инсталлера перезапустите бота**
+  (`systemctl restart awgram`), чтобы появились новые кнопки.
+- Отказы скрипта (занятое имя, занятый порт, неполный откат, файлы клиента
+  в двух папках и другие) показываются понятными фразами вместо общей
+  «Операция не удалась».
+- Документация ([docs/compat.md](docs/compat.md), README): какие команды
+  бот вызывает и с какой версии инсталлера.
+
+### 🇬🇧 English
+
+#### ✨ Added
+
+- **Client rename** (`manage rename`, installer v6.5.0+). A «✏️ Rename»
+  button on the client card — for the owner and for a group admin on their
+  group's clients. The name follows the same rules as at creation (a new
+  slug when the slug setting is on). Traffic, group and History move to the
+  new name. A leftover bot-DB row of a removed client with the same name is
+  archived as `name#id` and does not stick to the renamed client. Renaming
+  and the stats collector share a lock, so they never interleave.
+- **Expiry of an existing client** (`manage expiry`, v6.4.0+). A «⏳ Expiry»
+  button on the card: extend, set from today (7/30/90/180 days), custom,
+  clear. Keys stay the same, the config does not have to be re-imported.
+  Same rights as rename.
+- **«🌐 Network» section** (owner only): blocking clients from Russian
+  addresses (`block-ru on|off|update`, v6.3.10+), server port change
+  (`port`) and exit address (`exit-ip`). Every action asks for confirmation;
+  before a port change the bot warns that every client is regenerated and
+  that the new port has to be opened in the provider's firewall. Long
+  operations run in the background (up to 20 minutes), one at a time; when
+  a port change leaves some clients unregenerated, the bot offers
+  «Regenerate all».
+- **Server check** shows the entry address, the exit address (installer
+  v6.5.0+) and the block-ru state (v6.7.0+).
+- **Diagnostics with an operator profile** (`diagnose --carrier`): the
+  operator list is taken from the script's help.
+- For a client name longer than 15 characters the bot warns that the
+  AmneziaWG app on Android will not import such a file — on creation and on
+  rename.
+
+#### 🔧 Changed
+
+- Each new button appears only when the installed `manage_amneziawg.sh`
+  knows the command (checked through its `--help`); the minimum installer
+  is still v5.21.0. Capabilities are read once per process: **after
+  upgrading the installer, restart the bot** (`systemctl restart awgram`)
+  to see the new buttons.
+- Script refusals (name taken, port busy, incomplete rollback, client files
+  in both folders and others) are shown as clear messages instead of the
+  generic "Operation failed".
+- Documentation ([docs/compat.en.md](docs/compat.en.md), README): which
+  commands the bot calls and since which installer version.
+
 ## [0.13.7] — 2026-12-18
 
 ### 🇷🇺 Русский
@@ -1677,6 +1768,7 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
+[0.14.0]: https://github.com/ekuraev/awgram/compare/v0.13.7...v0.14.0
 [0.13.7]: https://github.com/ekuraev/awgram/compare/v0.13.6...v0.13.7
 [0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6
 [0.13.5]: https://github.com/ekuraev/awgram/compare/v0.13.4...v0.13.5
