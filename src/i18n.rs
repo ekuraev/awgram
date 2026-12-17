@@ -1633,6 +1633,57 @@ pub fn btn_history_back(lang: Lang) -> String {
     .to_string()
 }
 
+// --- срок существующего клиента ---
+pub fn btn_expiry_edit(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Срок",
+        Lang::En => "⏳ Expiry",
+    }
+    .to_string()
+}
+/// Кнопка «продлить на N»; `days` — уже локализованная подпись («30д»).
+pub fn btn_expiry_extend(lang: Lang, days: &str) -> String {
+    match lang {
+        Lang::Ru => format!("+{days}"),
+        Lang::En => format!("+{days}"),
+    }
+}
+pub fn btn_expiry_clear(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "♾ Без срока",
+        Lang::En => "♾ No expiry",
+    }
+    .to_string()
+}
+/// Экран правки срока: имя, текущий срок (`current` — как на карточке) и
+/// пояснение к двум рядам пресетов.
+pub fn expiry_edit_screen(lang: Lang, name: &str, current: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!(
+            "⏳ Срок клиента <b>{n}</b>: {current}\n\n«+» — продлить от текущего срока, без «+» — отсчитать от сегодня."
+        ),
+        Lang::En => format!(
+            "⏳ Expiry of client <b>{n}</b>: {current}\n\n\"+\" extends the current expiry, without it the count starts today."
+        ),
+    }
+}
+pub fn expiry_updating(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Меняю срок клиента…",
+        Lang::En => "⏳ Changing the client's expiry…",
+    }
+    .to_string()
+}
+/// Итог правки срока; `current` — новый срок в формате карточки.
+pub fn expiry_updated(lang: Lang, name: &str, current: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("✅ Срок клиента <b>{n}</b>: {current}"),
+        Lang::En => format!("✅ Expiry of client <b>{n}</b>: {current}"),
+    }
+}
+
 // --- переименование клиента ---
 pub fn btn_rename(lang: Lang) -> String {
     match lang {
@@ -2618,6 +2669,16 @@ pub fn group_label_line(lang: Lang, group: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_texts_escape_name_and_show_current() {
+        for lang in [Lang::Ru, Lang::En] {
+            let screen = expiry_edit_screen(lang, "a<b", "30 d");
+            assert!(screen.contains("a&lt;b") && screen.contains("30 d"));
+            let done = expiry_updated(lang, "a<b", "30 d");
+            assert!(done.contains("a&lt;b") && done.contains("30 d"));
+        }
+    }
 
     #[test]
     fn rename_texts_show_names_and_hint() {
