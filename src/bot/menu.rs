@@ -31,6 +31,15 @@ pub fn main_menu(lang: Lang) -> InlineKeyboardMarkup {
     ])
 }
 
+/// Выбор профиля оператора для диагностики: «Без оператора», затем по кнопке
+/// на оператора из справки инсталлера, «Назад».
+pub fn diagnose_carrier_menu(lang: Lang, carriers: &[String]) -> InlineKeyboardMarkup {
+    let mut rows = vec![vec![cb(&i18n::btn_diag_none(lang), "diag:none")]];
+    rows.extend(carriers.iter().map(|c| vec![cb(c, &format!("diag:{c}"))]));
+    rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
+    InlineKeyboardMarkup::new(rows)
+}
+
 /// Раздел «Группы» — только для владельцев (handlers не показывают его другим).
 pub fn groups_menu(lang: Lang, groups: &[(crate::store::GroupRow, i64)]) -> InlineKeyboardMarkup {
     let mut rows: Vec<Vec<InlineKeyboardButton>> = groups

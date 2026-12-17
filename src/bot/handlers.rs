@@ -75,6 +75,8 @@ pub enum Action {
     BackupSchedSet(SchedField),
     Check,
     Diagnose,
+    /// Запуск диагностики: `None` — без профиля оператора.
+    DiagnoseRun(Option<String>),
     Modify(String),
     ModifyParam(String, crate::vpn::validate::ModifyParam),
     Restart,
@@ -158,8 +160,19 @@ fn parse_callback(data: &str) -> Action {
         "aip:custom" => Action::RouteCustom,
         "aip:skip" => Action::RouteSkip,
         "aip:apply" => Action::RouteApply,
+        "diag:none" => Action::DiagnoseRun(None),
         _ => {
-            if let Some(v) = data.strip_prefix("g:card:") {
+            if let Some(v) = data.strip_prefix("diag:") {
+                // Идентификатор оператора — [a-z0-9_]+; иное не пропускаем к скрипту.
+                if !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    Action::DiagnoseRun(Some(v.to_string()))
+                } else {
+                    Action::Unknown
+                }
+            } else if let Some(v) = data.strip_prefix("g:card:") {
                 v.parse().map(Action::GroupCard).unwrap_or(Action::Unknown)
             } else if let Some(v) = data.strip_prefix("g:ren:") {
                 v.parse()
@@ -769,6 +782,30 @@ fn apply_sched_field(
     s
 }
 
+/// Запуск диагностики (с профилем оператора или без) и показ отчёта как есть.
+async fn run_diagnose(
+    bot: &Bot,
+    vpn: &Vpn,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    carrier: Option<String>,
+) {
+    let pid = progress(bot, chat, msg_id, i18n::diagnose_running(lang)).await;
+    let res = match carrier.as_deref() {
+        Some(id) => vpn.diagnose_carrier(id).await,
+        None => vpn.diagnose().await,
+    };
+    let text = match res {
+        Ok(body) => i18n::diagnose_result(lang, &truncate_for_message(body)),
+        Err(e) => {
+            tracing::error!(error = %e, "diagnose провалился");
+            i18n::error_text(lang, &e)
+        }
+    };
+    edit_or_send(bot, chat, pid, text, menu::main_menu(lang)).await;
+}
+
 /// Рендер экрана «⚙️ Авто-бэкап»: текущее расписание, ближайший запуск
 /// (или «Выключен») и, если сейчас идёт серия сбоев, отдельная строка о ней.
 async fn show_backup_sched(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
@@ -991,6 +1028,7 @@ fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
         | BackupSchedSet(_)
         | Check
         | Diagnose
+        | DiagnoseRun(_)
         | Groups
         | GroupCreate
         | GroupCard(_)
@@ -4574,15 +4612,23 @@ async fn callback_handler(
             edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
         }
         Action::Diagnose => {
-            let pid = progress(&bot, chat, msg_id, i18n::diagnose_running(lang)).await;
-            let text = match vpn.diagnose().await {
-                Ok(body) => i18n::diagnose_result(lang, &truncate_for_message(body)),
-                Err(e) => {
-                    tracing::error!(error = %e, "diagnose провалился");
-                    i18n::error_text(lang, &e)
-                }
-            };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            let carriers = vpn.caps().await.carriers;
+            if carriers.is_empty() {
+                // Список операторов не разобран — прежнее поведение.
+                run_diagnose(&bot, &vpn, chat, msg_id, lang, None).await;
+            } else {
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::diagnose_pick_carrier(lang),
+                    menu::diagnose_carrier_menu(lang, &carriers),
+                )
+                .await;
+            }
+        }
+        Action::DiagnoseRun(carrier) => {
+            run_diagnose(&bot, &vpn, chat, msg_id, lang, carrier).await;
         }
         Action::Groups => {
             let groups: Vec<(crate::store::GroupRow, i64)> = settings
@@ -5310,6 +5356,13 @@ mod tests {
     #[test]
     fn parse_callback_diagnose() {
         assert_eq!(parse_callback("diagnose"), Action::Diagnose);
+        assert_eq!(parse_callback("diag:none"), Action::DiagnoseRun(None));
+        assert_eq!(
+            parse_callback("diag:tele2_msk"),
+            Action::DiagnoseRun(Some("tele2_msk".into()))
+        );
+        assert_eq!(parse_callback("diag:Bad id;"), Action::Unknown);
+        assert_eq!(parse_callback("diag:"), Action::Unknown);
     }
 
     #[test]
@@ -5790,6 +5843,7 @@ mod tests {
             BackupSchedSet(SchedField::Period),
             Check,
             Diagnose,
+            DiagnoseRun(None),
             Modify("s".into()),
             ModifyParam("s".into(), crate::vpn::validate::ModifyParam::Dns),
             Restart,
@@ -5891,6 +5945,7 @@ mod tests {
                 BackupSchedSet(_) => {}
                 Check => {}
                 Diagnose => {}
+                DiagnoseRun(_) => {}
                 Modify(_) => {}
                 ModifyParam(_, _) => {}
                 Restart => {}
@@ -6071,6 +6126,8 @@ mod tests {
             (Action::BackupSchedSet(SchedField::Period), true, false),
             (Action::Check, true, false),
             (Action::Diagnose, true, false),
+            (Action::DiagnoseRun(None), true, false),
+            (Action::DiagnoseRun(Some("x".into())), true, false),
             (Action::Groups, true, false),
             (Action::GroupCreate, true, false),
             (Action::GroupCard(ga_group), true, false),
