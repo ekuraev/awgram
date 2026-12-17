@@ -11,6 +11,8 @@ const TICK_SECS: u64 = 60;
 const ROLLUP_EVERY_TICKS: u32 = 5;
 
 pub async fn tick(vpn: &Vpn, store: &Arc<Store>, now: i64) {
+    // Реестр клиентов не должен меняться, пока снимаем статистику
+    let _guard = vpn.roster_lock().lock().await;
     let clients = match vpn.stats().await {
         Ok(c) => c,
         Err(e) => {
@@ -31,6 +33,7 @@ pub async fn tick(vpn: &Vpn, store: &Arc<Store>, now: i64) {
     let store = store.clone();
     // rusqlite синхронный — пачку пишем вне асинхронного реактора
     let _ = tokio::task::spawn_blocking(move || store.ingest(now, &samples)).await;
+    // _guard отпускается здесь, после ingest
 }
 
 pub async fn run(vpn: Arc<Vpn>, store: Arc<Store>) {
