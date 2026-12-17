@@ -2057,6 +2057,74 @@ fn generation_line(lang: Lang, r: &crate::vpn::wire::CheckReport) -> Option<Stri
     }
 }
 
+/// Строка про запрет выхода на российские адреса (block-ru). `None` — нечего
+/// показывать (выключен и остатков нет). Общая для проверки и экрана «Сеть».
+pub fn block_ru_line(lang: Lang, s: &crate::vpn::wire::BlockRuState) -> Option<String> {
+    let ru = lang == Lang::Ru;
+    if s.enabled {
+        return Some(match s.in_force {
+            Some(true) => {
+                let n = s.networks.map(|n| n.to_string());
+                match (ru, n) {
+                    (true, Some(n)) => format!("🇷🇺 Запрет РФ: действует, {n} сетей"),
+                    (true, None) => "🇷🇺 Запрет РФ: действует".to_string(),
+                    (false, Some(n)) => format!("🇷🇺 Russia block: active, {n} networks"),
+                    (false, None) => "🇷🇺 Russia block: active".to_string(),
+                }
+            }
+            Some(false) => if ru {
+                "⚠️ Запрет РФ включён, но не работает"
+            } else {
+                "⚠️ Russia block is enabled but not working"
+            }
+            .to_string(),
+            None => if ru {
+                "⚠️ Запрет РФ: не удалось проверить"
+            } else {
+                "⚠️ Russia block: could not verify"
+            }
+            .to_string(),
+        });
+    }
+    match s.leftover {
+        Some(false) => None,
+        Some(true) => Some(
+            if ru {
+                "⚠️ Остатки выключенного запрета РФ"
+            } else {
+                "⚠️ Leftovers of the disabled Russia block"
+            }
+            .to_string(),
+        ),
+        None => Some(
+            if ru {
+                "⚠️ Запрет РФ: не удалось проверить остатки"
+            } else {
+                "⚠️ Russia block: could not check for leftovers"
+            }
+            .to_string(),
+        ),
+    }
+}
+
+/// Строки входа/выхода: показываем только непустые значения.
+fn endpoint_exit_lines(lang: Lang, r: &crate::vpn::wire::CheckReport) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(e) = r.endpoint.as_deref().filter(|e| !e.is_empty()) {
+        out.push(match lang {
+            Lang::Ru => format!("🌍 Вход: {}", html_escape(e)),
+            Lang::En => format!("🌍 Entry: {}", html_escape(e)),
+        });
+    }
+    if let Some(e) = r.exit_ip.as_deref().filter(|e| !e.is_empty()) {
+        out.push(match lang {
+            Lang::Ru => format!("🚪 Выход: {}", html_escape(e)),
+            Lang::En => format!("🚪 Exit: {}", html_escape(e)),
+        });
+    }
+    out
+}
+
 pub fn check_card(lang: Lang, r: &crate::vpn::wire::CheckReport) -> String {
     let header = if r.ok { "✅" } else { "❌" };
     let mut lines = Vec::new();
@@ -2194,7 +2262,24 @@ pub fn check_card(lang: Lang, r: &crate::vpn::wire::CheckReport) -> String {
             lines.push(fw);
         }
     }
+    lines.extend(endpoint_exit_lines(lang, r));
+    lines.extend(r.block_ru.as_ref().and_then(|b| block_ru_line(lang, b)));
     lines.join("\n")
+}
+
+pub fn btn_diag_none(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "Без оператора",
+        Lang::En => "No carrier",
+    }
+    .to_string()
+}
+pub fn diagnose_pick_carrier(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🔬 <b>Диагностика</b>\nВыберите профиль оператора связи:",
+        Lang::En => "🔬 <b>Diagnostics</b>\nPick a carrier profile:",
+    }
+    .to_string()
 }
 
 // --- группы (#20) ---
@@ -3086,6 +3171,91 @@ mod tests {
             assert!(!repair_result(l, 1).is_empty());
             assert!(!repair_result(l, 2).is_empty());
         }
+    }
+
+    #[test]
+    fn block_ru_line_covers_all_cases() {
+        use crate::vpn::wire::BlockRuState as B;
+        let off = B::default();
+        assert_eq!(
+            block_ru_line(
+                Lang::Ru,
+                &B {
+                    leftover: Some(false),
+                    ..off.clone()
+                }
+            ),
+            None
+        );
+        let on = B {
+            enabled: true,
+            in_force: Some(true),
+            networks: Some(1234),
+            ..off.clone()
+        };
+        assert!(block_ru_line(Lang::Ru, &on).unwrap().contains("1234"));
+        assert!(block_ru_line(Lang::En, &on).unwrap().contains("1234"));
+        let broken = B {
+            enabled: true,
+            in_force: Some(false),
+            ..off.clone()
+        };
+        let t = block_ru_line(Lang::Ru, &broken).unwrap();
+        assert!(t.contains("⚠️") && t.contains("не работает"), "{t}");
+        assert!(block_ru_line(Lang::En, &broken)
+            .unwrap()
+            .contains("not working"));
+        let unk = B {
+            enabled: true,
+            in_force: None,
+            ..off.clone()
+        };
+        assert!(block_ru_line(Lang::Ru, &unk)
+            .unwrap()
+            .contains("не удалось проверить"));
+        assert!(block_ru_line(Lang::En, &unk)
+            .unwrap()
+            .contains("could not verify"));
+        let left = B {
+            leftover: Some(true),
+            ..off.clone()
+        };
+        assert!(block_ru_line(Lang::Ru, &left).unwrap().contains("Остатки"));
+        assert!(block_ru_line(Lang::En, &left)
+            .unwrap()
+            .contains("Leftovers"));
+        let lunk = B {
+            leftover: None,
+            ..off
+        };
+        assert!(block_ru_line(Lang::Ru, &lunk)
+            .unwrap()
+            .contains("не удалось проверить остатки"));
+        assert!(block_ru_line(Lang::En, &lunk)
+            .unwrap()
+            .contains("leftovers"));
+    }
+
+    #[test]
+    fn check_card_shows_endpoint_and_exit() {
+        use crate::vpn::wire::CheckReport;
+        let r = CheckReport {
+            endpoint: Some("1.2.3.4:443<b>".into()),
+            exit_ip: Some("5.6.7.8".into()),
+            ..Default::default()
+        };
+        let ru = check_card(Lang::Ru, &r);
+        assert!(ru.contains("Вход: 1.2.3.4:443&lt;b&gt;"), "{ru}");
+        assert!(ru.contains("Выход: 5.6.7.8"), "{ru}");
+        let en = check_card(Lang::En, &r);
+        assert!(en.contains("Entry:") && en.contains("Exit:"), "{en}");
+        let none = check_card(Lang::Ru, &CheckReport::default());
+        assert!(!none.contains("Вход") && !none.contains("Выход"));
+        let empty = CheckReport {
+            exit_ip: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!check_card(Lang::Ru, &empty).contains("Выход"));
     }
 
     #[test]
