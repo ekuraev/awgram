@@ -47,6 +47,9 @@ tangible on budget VPS hosts.
   LAN. When the
   installer supports `add --allowed-ips`, the routes are set by the same call
   that creates the client, otherwise by a separate edit right after it.
+- ✏️ **Rename** a client and ⏳ **edit its expiry** (extend or clear) without
+  new keys; history, traffic and group are kept. Owner and group admin (own
+  group).
 - ⚙️ **Modify client parameters**: Keepalive, DNS, AllowedIPs, Endpoint.
 - 🔄 **Config re-issue**: one client or all at once (optionally with route
   reset).
@@ -74,8 +77,10 @@ tangible on budget VPS hosts.
 ### Server
 
 - 🩺 **Check**: card with service, interface, port, module, clients and
-  firewall status (✅/⚠️/❌).
-- 🔬 **Environment diagnostics**.
+  firewall status (✅/⚠️/❌); entry and exit address, Russia block state.
+- 🔬 **Environment diagnostics**, with an operator profile for the owner.
+- 🌐 **Network** (owner only): Russia block (on/off/update list), port change,
+  exit address. Buttons show only if the installer supports them.
 - 🔁 **Restart service** and 🛠 **kernel module repair** (DKMS rebuild).
 - 💾 **Backups**: scheduled with rotation and reports, comments and
   pinning, restore AmneziaWG and, optionally, the bot's own database
@@ -162,7 +167,8 @@ and depends directly on its `--json` interface.
   [v5.21.0](https://github.com/bivlked/amneziawg-installer/releases/tag/v5.21.0).
 - Subcommands: `add`, `remove`, `list`, `stats`, `regen`, `modify`, `backup`,
   `restore`, `check`, `restart`, `repair-module` — all with `--json`; plus
-  `diagnose` as plain text, whose report the bot shows as is.
+  `diagnose` as plain text, whose report the bot shows as is; `rename`,
+  `expiry`, `block-ru`, `port`, `exit-ip` are detected from the script's help.
 - The optional `add --allowed-ips` (installer v5.32.0 and newer) is detected
   from the script's help rather than its version; without it the `add` +
   `modify` path is used.
