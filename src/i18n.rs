@@ -2096,7 +2096,10 @@ pub fn block_ru_line(lang: Lang, s: &crate::vpn::wire::BlockRuState) -> Option<S
             }
             .to_string(),
         ),
-        None => Some(
+        // Апстрим: v6.8.0 отдаёт `leftover:null` только вместе с непустым
+        // `unverified`; v6.7.0 шлёт bool, а у более старых `leftover` нет
+        // вовсе — это «остатков нет», а не «не удалось проверить».
+        None if s.unverified.is_some() => Some(
             if ru {
                 "⚠️ Запрет РФ: не удалось проверить остатки"
             } else {
@@ -2104,6 +2107,7 @@ pub fn block_ru_line(lang: Lang, s: &crate::vpn::wire::BlockRuState) -> Option<S
             }
             .to_string(),
         ),
+        None => None,
     }
 }
 
