@@ -43,12 +43,14 @@ awgram-setup update --channel stable   # вернуться на стабиль�
 ([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
 
 Что ставит `awgram-setup install --mode hardened` (путь — ваш `clients_dir`,
-по умолчанию `/root/awg`):
+по умолчанию `/root/awg`; на сервере с `--conf-dir` инсталлера v6.8.0 —
+папка из `/etc/amneziawg-installer.dir`, её `awgram-setup` берёт сам):
 
 | Путь | Доступ | Default (для новых файлов) |
 |---|---|---|
 | `/root` и другие каталоги выше `clients_dir`, которые `awgram` не может пройти | `u:awgram:x` — только проход, без списка файлов | — |
 | `/root/awg` | `u:awgram:r-x` на каталог и существующие файлы | `u:awgram:r-x` |
+| `/root/awg/clients` (если есть, инсталлер v6.6.0 с `--clients-subdir`) | `u:awgram:r-x` на каталог и существующие файлы | `u:awgram:r-x` |
 | `/root/awg/backups` | `u:awgram:rwx` | `u:awgram:r--`, `g::---`, `o::---` |
 | `/root/awg/backups/awgram` | `u:awgram:rwx` | `u:awgram:rwx` |
 
@@ -61,11 +63,13 @@ awgram-setup update --channel stable   # вернуться на стабиль�
 режимом `644`) бот сможет прочитать по имени.
 
 Эти права выставляет только `awgram-setup install --mode hardened`;
-`awgram-setup update` ограничивается бинарником и скриптом. Поэтому после
-обновления до awgram v0.13.6, после переустановки AmneziaWG (её установщик
-заново выставляет права на каталог клиентов) и после `manage restore`
-(то же — на файлы клиентов) повторите `sudo awgram-setup install --mode
-hardened`: иначе бот в hardened-режиме потеряет доступ к файлам.
+`awgram-setup update` ограничивается бинарником и скриптом. Повторите
+`sudo awgram-setup install --mode hardened` после обновления до awgram
+v0.13.6 и после переустановки AmneziaWG с `--uninstall`: она удаляет
+рабочую папку вместе с ACL. На инсталлере старше v6.4.1 то же нужно и после
+`manage restore` и повторного запуска установщика AmneziaWG — они гасят
+маску ACL на файлах клиентов; с v6.4.1 права сохраняются
+([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
 
 Если инсталлер старше v6.3.13, `awgram-setup` предупреждает об этом, а бот
 на каждый бэкап отвечает «Архив бэкапа недоступен для чтения»: архив остаётся
@@ -81,15 +85,22 @@ sudo setfacl -m u:awgram:r /root/awg/backups/*.tar.gz
 
 ## Файлы клиентов в hardened-режиме
 
-Инсталлер создаёт `.conf`, `.png` и `.vpnuri` через временный файл, который
-`mktemp` делает с режимом 0600: при default ACL на каталоге права нового
-файла задаёт ACL каталога, ограниченный режимом создания, — запись
-`u:awgram:r-x` перестаёт действовать уже в момент создания, а `chmod 600`
-после записи лишь закрепляет это. Поэтому файлы клиентов, созданных после
-настройки ACL, бот прочитать не может: отправить конфиг, QR или ссылку
-такого клиента через бота не выйдет, пока права не обновятся. Существующие
-файлы открывает повторная установка (её рекурсивный `setfacl` пересчитывает
-маску):
+С инсталлера **v6.4.1** файлы клиентов (`.conf`, `.png`, `.vpnuri`) и метки
+срока сохраняют ACL каталога после `add`, `regen`, `modify`, `expiry` и
+`restore`, и бот читает их без ручных действий
+([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+На сервере с `--clients-subdir` (v6.6.0) файлы лежат в `clients_dir/clients`:
+бот ищет их там раньше, чем в `clients_dir`, — тем же порядком, что и
+инсталлер, а сама папка `clients/` наследует маску default ACL с
+`clients_dir`.
+
+На инсталлере **старше v6.4.1** (`awgram-setup` в hardened-режиме об этом
+предупреждает) файлы создаются через `mktemp` с режимом 0600, а после записи
+следует `chmod 600`: запись `u:awgram:r-x` остаётся в `getfacl`, но не
+действует. Отправить конфиг, QR или ссылку клиента, созданного или
+перевыпущенного после настройки ACL, через бота не выйдет. Обновите
+инсталлер; до тех пор существующие файлы открывает повторная установка (её
+рекурсивный `setfacl` пересчитывает маску):
 
 ```bash
 sudo awgram-setup install --yes
@@ -98,8 +109,7 @@ sudo awgram-setup install --yes
 sudo setfacl -m u:awgram:rx /root/awg/*.conf /root/awg/*.png /root/awg/*.vpnuri
 ```
 
-Файлы следующих новых клиентов снова получат `600` — ограничение снимется
-только исправлением в инсталлере. В root-режиме проблемы нет.
+В root-режиме проблемы нет.
 
 ## Ручное восстановление из бандла
 

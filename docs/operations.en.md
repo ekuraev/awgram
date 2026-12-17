@@ -43,12 +43,15 @@ there it is created with the right mode at once, while older versions run
 ([bivlked/amneziawg-installer#256](https://github.com/bivlked/amneziawg-installer/issues/256)).
 
 What `awgram-setup install --mode hardened` sets (the path is your
-`clients_dir`, `/root/awg` by default):
+`clients_dir`, `/root/awg` by default; on a server installed with
+`--conf-dir` of installer v6.8.0 — the directory from
+`/etc/amneziawg-installer.dir`, which `awgram-setup` picks up itself):
 
 | Path | Access | Default (for new files) |
 |---|---|---|
 | `/root` and the other directories above `clients_dir` that `awgram` cannot traverse | `u:awgram:x` — traversal only, no listing | — |
 | `/root/awg` | `u:awgram:r-x` on the directory and the existing files | `u:awgram:r-x` |
+| `/root/awg/clients` (if present, installer v6.6.0 with `--clients-subdir`) | `u:awgram:r-x` on the directory and the existing files | `u:awgram:r-x` |
 | `/root/awg/backups` | `u:awgram:rwx` | `u:awgram:r--`, `g::---`, `o::---` |
 | `/root/awg/backups/awgram` | `u:awgram:rwx` | `u:awgram:rwx` |
 
@@ -62,11 +65,14 @@ files in `/root`, but a file there that is open to everyone (mode `644`, for
 one) can be read by the bot by name.
 
 Only `awgram-setup install --mode hardened` sets these entries;
-`awgram-setup update` replaces the binary and the script and nothing else. So
-after upgrading to awgram v0.13.6, after reinstalling AmneziaWG (its installer
-resets the permissions of the clients dir) and after `manage restore` (the
-same for the client files), rerun `sudo awgram-setup install --mode hardened`
-— otherwise the hardened-mode bot loses access to the files.
+`awgram-setup update` replaces the binary and the script and nothing else.
+Rerun `sudo awgram-setup install --mode hardened` after upgrading to awgram
+v0.13.6 and after reinstalling AmneziaWG with `--uninstall`: it removes the
+work directory together with the ACLs. On an installer older than v6.4.1 the
+same is needed after `manage restore` and after rerunning the AmneziaWG
+installer — they reset the ACL mask on the client files; since v6.4.1 the
+permissions are kept
+([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
 
 If the installer is older than v6.3.13, `awgram-setup` warns about it, and
 the bot answers every backup with "The backup archive isn't readable": the
@@ -83,14 +89,21 @@ sudo setfacl -m u:awgram:r /root/awg/backups/*.tar.gz
 
 ## Client files in hardened mode
 
-The installer creates `.conf`, `.png` and `.vpnuri` through a temporary file
-that `mktemp` makes with mode 0600: with a default ACL on the directory the
-rights of a new file come from the directory's ACL, limited by the creation
-mode — the `u:awgram:r-x` entry stops working the moment the file is
-created, and the `chmod 600` after writing only seals it. So the bot cannot
-read the files of clients created after the ACL setup: the config, QR or
-link of such a client cannot be sent through the bot until the rights are
-refreshed. A reinstall reopens the existing files (its recursive `setfacl`
+Since installer **v6.4.1** client files (`.conf`, `.png`, `.vpnuri`) and the
+expiry stamps keep the directory ACL after `add`, `regen`, `modify`,
+`expiry` and `restore`, and the bot reads them with no manual steps
+([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+On a server with `--clients-subdir` (v6.6.0) the files live in
+`clients_dir/clients`: the bot looks there before `clients_dir`, in the same
+order as the installer, and the `clients/` folder itself inherits the
+default ACL mask of `clients_dir`.
+
+On an installer **older than v6.4.1** (`awgram-setup` warns about it in
+hardened mode) the files are created by `mktemp` with mode 0600 and get
+`chmod 600` after writing: the `u:awgram:r-x` entry stays in `getfacl` but
+does not work. The config, QR or link of a client created or regenerated
+after the ACL setup cannot be sent through the bot. Update the installer;
+until then a reinstall reopens the existing files (its recursive `setfacl`
 recalculates the mask):
 
 ```bash
@@ -100,8 +113,7 @@ sudo awgram-setup install --yes
 sudo setfacl -m u:awgram:rx /root/awg/*.conf /root/awg/*.png /root/awg/*.vpnuri
 ```
 
-The files of the next new clients get `600` again — the limitation goes away
-only with a fix in the installer. In root mode there is no such problem.
+In root mode there is no such problem.
 
 ## Manual restore from a bundle
 
