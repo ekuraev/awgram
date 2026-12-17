@@ -30,6 +30,11 @@ pub enum EventKind {
     InviteCreate,
     InviteUse,
     InviteRevoke,
+    Rename,
+    Expiry,
+    BlockRu,
+    Port,
+    ExitIp,
 }
 
 impl EventKind {
@@ -55,6 +60,11 @@ impl EventKind {
             EventKind::InviteCreate => "invite_create",
             EventKind::InviteUse => "invite_use",
             EventKind::InviteRevoke => "invite_revoke",
+            EventKind::Rename => "rename",
+            EventKind::Expiry => "expiry",
+            EventKind::BlockRu => "block_ru",
+            EventKind::Port => "port",
+            EventKind::ExitIp => "exit_ip",
         }
     }
 }

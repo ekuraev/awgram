@@ -10,6 +10,7 @@ use rusqlite::Connection;
 mod backups;
 mod events;
 mod groups;
+mod rename;
 mod settings;
 mod stats;
 

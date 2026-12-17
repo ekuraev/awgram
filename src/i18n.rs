@@ -472,6 +472,10 @@ pub fn event_label(lang: Lang, kind: &str) -> String {
         (Lang::En, "regen") | (Lang::En, "regen_all") => "♻️ regenerated",
         (Lang::Ru, "modify") => "✏️ изменён",
         (Lang::En, "modify") => "✏️ modified",
+        (Lang::Ru, "rename") => "✏️ переименован",
+        (Lang::En, "rename") => "✏️ renamed",
+        (Lang::Ru, "expiry") => "⏳ срок изменён",
+        (Lang::En, "expiry") => "⏳ expiry changed",
         _ => return kind.to_string(),
     }
     .to_string()

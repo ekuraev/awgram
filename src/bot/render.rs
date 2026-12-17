@@ -85,7 +85,17 @@ pub fn format_client_history(lang: Lang, name: &str, events: &[EventRow], now: i
         .enumerate()
         .map(|(i, e)| {
             let when = format_handshake(lang, now, e.ts);
-            let label = i18n::event_label(lang, &e.kind);
+            let mut label = i18n::event_label(lang, &e.kind);
+            // Для переименования дописываем прежнее имя из details.
+            if e.kind == "rename" {
+                if let Some(old) = e.details.as_deref() {
+                    let was = match lang {
+                        Lang::Ru => "было",
+                        Lang::En => "was",
+                    };
+                    label = format!("{label} ({was}: {})", i18n::html_escape(old));
+                }
+            }
             let session = (e.kind == "offline")
                 .then(|| {
                     events[i + 1..]
@@ -496,6 +506,21 @@ mod tests {
         let off = text.find("отключился").unwrap();
         let on = text.find("подключился").unwrap();
         assert!(off < on); // новые сверху
+    }
+
+    #[test]
+    fn history_rename_shows_old_name_escaped() {
+        let ev = |details: &str| EventRow {
+            ts: 100,
+            kind: "rename".into(),
+            client: Some("bob".into()),
+            actor: Some(1),
+            details: Some(details.into()),
+        };
+        let ru = format_client_history(Lang::Ru, "bob", &[ev("a<b>")], 200);
+        assert!(ru.contains("✏️ переименован (было: a&lt;b&gt;)"));
+        let en = format_client_history(Lang::En, "bob", &[ev("alice")], 200);
+        assert!(en.contains("✏️ renamed (was: alice)"));
     }
 
     #[test]
