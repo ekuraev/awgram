@@ -29,6 +29,8 @@ own minimum installer version: `rename` (v6.5.0+), `expiry` (v6.4.0+),
 `block_ru` in v6.7.0. The buttons for these features appear based on the
 script's own `--help`: on an older installer the button is simply absent, the
 rest of the bot works as before and the minimum version does not change.
+Capabilities are read once per bot process, so after upgrading the installer
+restart the bot (`systemctl restart awgram`) to see the new buttons.
 
 ## Optional `add --allowed-ips`
 
