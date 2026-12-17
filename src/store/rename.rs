@@ -7,12 +7,17 @@ use crate::store::{EventKind, Store};
 impl Store {
     /// Переименовать `old` в `new` одной транзакцией.
     ///
-    /// - Удалённый тёзка (`new` с `removed_at` не NULL) отодвигается в
-    ///   `new#<id>` вместе со своими событиями: имя с `#` не проходит
-    ///   `validate_name`, с живым клиентом не столкнётся.
-    /// - Живой тёзка → `Err(SqliteFailure(ConstraintViolation))`, ничего не
-    ///   меняется. Нет строки `old` → `Err(QueryReturnedNoRows)`, тоже без
-    ///   изменений.
+    /// Вызывается только после того, как сервер подтвердил переименование под
+    /// замком ростера, поэтому любая существующая строка `new` устарела
+    /// (удалена на сервере, а `removed_at` проставит лишь следующий тик
+    /// коллектора).
+    ///
+    /// - Тёзка `new` (в том числе без `removed_at`) отодвигается в
+    ///   `new#<id>` вместе со своими событиями, `removed_at` ставится, если
+    ///   был NULL: имя с `#` не проходит `validate_name`, с живым клиентом не
+    ///   столкнётся.
+    /// - `old == new` → `Err(SqliteFailure(ConstraintViolation))`. Нет строки
+    ///   `old` → `Err(QueryReturnedNoRows)`; в обоих случаях без изменений.
     /// - Строка получает `removed_at = NULL`, пишется событие `rename`
     ///   (`client = new`, `details = old`).
     pub fn rename_client(
@@ -24,6 +29,12 @@ impl Store {
     ) -> Result<(), rusqlite::Error> {
         self.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
+            if old == new {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                    Some(format!("client {new} already exists")),
+                ));
+            }
             // Нет строки old — QueryReturnedNoRows.
             tx.query_row("SELECT id FROM clients WHERE name=?1", [old], |r| {
                 r.get::<_, i64>(0)
@@ -37,17 +48,11 @@ impl Store {
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 Err(e) => return Err(e),
             };
-            if let Some((id, removed_at)) = namesake {
-                if removed_at.is_none() {
-                    return Err(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                        Some(format!("client {new} already exists")),
-                    ));
-                }
+            if let Some((id, _)) = namesake {
                 let archived = format!("{new}#{id}");
                 tx.execute(
-                    "UPDATE clients SET name=?1 WHERE id=?2",
-                    rusqlite::params![archived, id],
+                    "UPDATE clients SET name=?1, removed_at=COALESCE(removed_at, ?3) WHERE id=?2",
+                    rusqlite::params![archived, id, now],
                 )?;
                 tx.execute(
                     "UPDATE events SET client=?1 WHERE client=?2",
@@ -153,6 +158,16 @@ mod tests {
         let archived = format!("bob#{bob_id}");
         assert!(client_names(&store).contains(&archived));
         assert_eq!(store.client_group(&archived), Some(g_old));
+        let archived_removed: Option<i64> = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT removed_at FROM clients WHERE name=?1",
+                    [&archived],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(archived_removed, Some(7));
         let ev = store.client_events(&archived, 10);
         assert_eq!(ev.len(), 2);
         assert_eq!(store.traffic_summary(Some(&archived), NOW).total.rx, 10);
@@ -163,19 +178,53 @@ mod tests {
     }
 
     #[test]
-    fn rename_refuses_live_namesake() {
+    fn rename_archives_stale_live_namesake() {
+        let store = Store::open_in_memory();
+        let g_alice = store.create_group("a", 0).unwrap();
+        let g_bob = store.create_group("b", 0).unwrap();
+        seed_daily(&store, "alice");
+        store.assign_client_group("alice", Some(g_alice), 1);
+        store.assign_client_group("bob", Some(g_bob), 1);
+        store.log_event(5, EventKind::ClientAdd, Some("alice"), Some(1), None);
+        store.log_event(6, EventKind::ClientRemove, Some("bob"), Some(1), None);
+        let bob_id: i64 = store
+            .with_conn(|c| c.query_row("SELECT id FROM clients WHERE name='bob'", [], |r| r.get(0)))
+            .unwrap();
+
+        store.rename_client("alice", "bob", NOW, 42).unwrap();
+
+        let archived = format!("bob#{bob_id}");
+        assert!(client_names(&store).contains(&archived));
+        assert_eq!(store.client_group(&archived), Some(g_bob));
+        let ev = store.client_events(&archived, 10);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "client_remove");
+        let removed: Option<i64> = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT removed_at FROM clients WHERE name=?1",
+                    [&archived],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(removed, Some(NOW));
+        assert_eq!(store.client_group("bob"), Some(g_alice));
+        assert_eq!(store.traffic_summary(Some("bob"), NOW).total.rx, 10);
+        let new_ev = store.client_events("bob", 10);
+        assert!(new_ev.iter().any(|e| e.kind == "client_add"));
+        assert!(new_ev.iter().all(|e| e.kind != "client_remove"));
+        assert!(store.client_events("alice", 10).is_empty());
+    }
+
+    #[test]
+    fn rename_rejects_same_name_and_missing_old() {
         let store = Store::open_in_memory();
         store.assign_client_group("alice", None, 1);
-        store.assign_client_group("bob", None, 1);
-        store.log_event(5, EventKind::ClientAdd, Some("alice"), Some(1), None);
-        assert!(store.rename_client("alice", "bob", NOW, 42).is_err());
-        assert_eq!(client_names(&store), vec!["alice", "bob"]);
-        let ev = store.client_events("alice", 10);
-        assert_eq!(ev.len(), 1);
-        assert!(store.client_events("bob", 10).is_empty());
-        // Нет исходной строки — тоже ошибка без изменений.
+        assert!(store.rename_client("alice", "alice", NOW, 42).is_err());
+        assert_eq!(client_names(&store), vec!["alice"]);
         assert!(store.rename_client("ghost", "zed", NOW, 42).is_err());
-        assert_eq!(client_names(&store), vec!["alice", "bob"]);
+        assert_eq!(client_names(&store), vec!["alice"]);
     }
 
     #[test]
