@@ -591,7 +591,12 @@ pub fn allowed_ips_menu(
     InlineKeyboardMarkup::new(rows)
 }
 
-pub fn client_card(lang: Lang, name: &str, is_owner: bool) -> InlineKeyboardMarkup {
+pub fn client_card(
+    lang: Lang,
+    name: &str,
+    is_owner: bool,
+    caps: &crate::vpn::InstallerCaps,
+) -> InlineKeyboardMarkup {
     let conf_txt = match lang {
         Lang::Ru => "📄 Конфиг",
         Lang::En => "📄 Config",
@@ -615,12 +620,18 @@ pub fn client_card(lang: Lang, name: &str, is_owner: bool) -> InlineKeyboardMark
         ],
     ];
     // «Изменить» и «Перенести» — owner-only (их Action'ы гейтятся ролью,
-    // групповому админу мёртвые кнопки не показываем); «История» — всем.
+    // групповому админу мёртвые кнопки не показываем); «История» и
+    // «Переименовать» — всем, кто видит карточку.
     let mut util_row = Vec::new();
     if is_owner {
         util_row.push(cb(&i18n::btn_modify(lang), &format!("mod:{name}")));
     }
     util_row.push(cb(&i18n::btn_history(lang), &format!("history:{name}")));
+    // «Переименовать» — владельцу и групповому админу (клиент в его скоупе,
+    // иначе карточку он не увидел бы), только если инсталлер знает `rename`.
+    if caps.rename {
+        util_row.push(cb(&i18n::btn_rename(lang), &format!("ren:{name}")));
+    }
     rows.push(util_row);
     if is_owner {
         rows.push(vec![cb(
@@ -859,6 +870,19 @@ pub fn backup_notice_menu(lang: Lang) -> InlineKeyboardMarkup {
 mod tests {
     use super::*;
 
+    /// Инсталлер без новых команд (`rename`, `expiry` …).
+    fn no_caps() -> crate::vpn::InstallerCaps {
+        crate::vpn::InstallerCaps::default()
+    }
+
+    /// Есть ли в строке клавиатуры кнопка с данным callback.
+    fn row_has(row: &[InlineKeyboardButton], data: &str) -> bool {
+        row.iter().any(|b| {
+            matches!(&b.kind,
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == data)
+        })
+    }
+
     fn all_callback_data(kb: &InlineKeyboardMarkup) -> Vec<String> {
         kb.inline_keyboard
             .iter()
@@ -910,7 +934,7 @@ mod tests {
 
     #[test]
     fn client_card_has_modify_button() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", true));
+        let data = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
         assert!(data.contains(&"mod:alice".to_string()));
     }
 
@@ -941,7 +965,7 @@ mod tests {
 
     #[test]
     fn client_card_encodes_name() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", false));
+        let data = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
         assert!(data.contains(&"conf:alice".to_string()));
         assert!(data.contains(&"regen:alice".to_string()));
     }
@@ -1570,13 +1594,37 @@ mod tests {
     }
 
     #[test]
+    fn client_card_shows_rename_when_supported() {
+        // «Переименовать» — только если инсталлер знает `rename`; видна и
+        // групповому админу (права на клиента проверяет authorize).
+        let caps = crate::vpn::InstallerCaps {
+            rename: true,
+            ..Default::default()
+        };
+        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &caps));
+        assert!(owner.contains(&"ren:alice".to_string()));
+        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &caps));
+        assert!(ga.contains(&"ren:alice".to_string()));
+        let old = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        assert!(!old.contains(&"ren:alice".to_string()));
+        // Кнопка — в строке «Истории», а не отдельной строкой.
+        let kb = client_card(Lang::Ru, "alice", false, &caps);
+        let row = kb
+            .inline_keyboard
+            .iter()
+            .find(|r| row_has(r, "history:alice"))
+            .expect("строка «Истории»");
+        assert!(row_has(row, "ren:alice"));
+    }
+
+    #[test]
     fn client_card_modify_and_move_only_for_owner() {
         // «Изменить» и «Перенести» — owner-only: групповому админу обе кнопки
         // не показываются (их Action'ы и так гейтятся ролью).
-        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true));
+        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
         assert!(owner.contains(&"mod:alice".to_string()));
         assert!(owner.contains(&"gmove:alice".to_string()));
-        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false));
+        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
         assert!(!ga.contains(&"mod:alice".to_string()));
         assert!(!ga.contains(&"gmove:alice".to_string()));
     }
@@ -1694,7 +1742,7 @@ mod tests {
 
     #[test]
     fn client_card_has_four_artifact_buttons() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", false));
+        let data = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
         assert!(data.contains(&"conf:alice".to_string()));
         assert!(data.contains(&"qr:alice".to_string()));
         assert!(data.contains(&"uri:alice".to_string()));

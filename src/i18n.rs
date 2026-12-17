@@ -1632,6 +1632,69 @@ pub fn btn_history_back(lang: Lang) -> String {
     }
     .to_string()
 }
+
+// --- переименование клиента ---
+pub fn btn_rename(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "✏️ Переименовать",
+        Lang::En => "✏️ Rename",
+    }
+    .to_string()
+}
+/// Запрос нового имени: текущее имя и та же подсказка, что при создании
+/// (правила нормализации и слаг одинаковы).
+pub fn ask_rename(lang: Lang, name: &str, slug_on: bool) -> String {
+    let n = html_escape(name);
+    let head = match lang {
+        Lang::Ru => format!("✏️ Переименование клиента <b>{n}</b>."),
+        Lang::En => format!("✏️ Renaming client <b>{n}</b>."),
+    };
+    format!("{head}\n\n{}", ask_client_name(lang, slug_on))
+}
+pub fn rename_unchanged(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ Имя не изменилось.",
+        Lang::En => "⚠️ The name is unchanged.",
+    }
+    .to_string()
+}
+pub fn renaming(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Переименовываю клиента…",
+        Lang::En => "⏳ Renaming client…",
+    }
+    .to_string()
+}
+pub fn renamed(lang: Lang, old: &str, new: &str) -> String {
+    let (o, n) = (html_escape(old), html_escape(new));
+    match lang {
+        Lang::Ru => format!("✅ Переименован: <b>{o}</b> → <b>{n}</b>"),
+        Lang::En => format!("✅ Renamed: <b>{o}</b> → <b>{n}</b>"),
+    }
+}
+/// Сервер переименовал клиента, а база бота — нет: история и трафик могли
+/// остаться под старым именем.
+pub fn rename_history_not_moved(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ История и трафик клиента могли не перенестись к новому имени — подробности в журнале бота.",
+        Lang::En => "⚠️ The client's history and traffic may not have moved to the new name — see the bot log for details.",
+    }
+    .to_string()
+}
+/// Предупреждение о длинном имени: `name` — одно имя или список через запятую
+/// (итог массовой генерации).
+pub fn android_name_warning(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    let max = crate::vpn::validate::ANDROID_NAME_MAX;
+    match lang {
+        Lang::Ru => format!(
+            "⚠️ Имя длиннее {max} символов: {n}. Приложение AmneziaWG на Android не импортирует такой файл."
+        ),
+        Lang::En => format!(
+            "⚠️ Name longer than {max} characters: {n}. The AmneziaWG app on Android won't import such a file."
+        ),
+    }
+}
 pub fn modify_param_label(lang: Lang, p: crate::vpn::validate::ModifyParam) -> String {
     use crate::vpn::validate::ModifyParam;
     match (lang, p) {
@@ -2555,6 +2618,20 @@ pub fn group_label_line(lang: Lang, group: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_texts_show_names_and_hint() {
+        for lang in [Lang::Ru, Lang::En] {
+            let ask = ask_rename(lang, "alice", true);
+            assert!(ask.contains("<b>alice</b>"));
+            assert!(ask.contains(&ask_client_name(lang, true)));
+            let done = renamed(lang, "alice", "bob");
+            assert!(done.contains("<b>alice</b>") && done.contains("<b>bob</b>"));
+            let warn = android_name_warning(lang, "a-very-long-name, x<y");
+            assert!(warn.contains("15"));
+            assert!(warn.contains("x&lt;y"), "имена экранируются");
+        }
+    }
 
     #[test]
     fn escapes_html_specials() {
