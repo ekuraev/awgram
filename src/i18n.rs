@@ -3228,8 +3228,11 @@ mod tests {
         assert!(block_ru_line(Lang::En, &left)
             .unwrap()
             .contains("Leftovers"));
+        // Старый инсталлер: leftover и unverified отсутствуют — строки нет.
+        assert_eq!(block_ru_line(Lang::Ru, &off), None);
         let lunk = B {
             leftover: None,
+            unverified: Some("xtables-lock".into()),
             ..off
         };
         assert!(block_ru_line(Lang::Ru, &lunk)
