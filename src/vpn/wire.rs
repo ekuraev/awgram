@@ -264,6 +264,104 @@ pub struct CheckReport {
     /// `"unreadable"`, когда `protocol` — `null` из-за нечитаемого маркера.
     #[serde(default)]
     pub protocol_error: Option<String>,
+    /// Адрес входа, который инсталлер отдаёт клиентам (v6.8.0+); `null` — не определён.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Заданный адрес выхода (`exit-ip`); `null` — выход через адрес по умолчанию.
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    /// Состояние запрета выхода на российские адреса; у старых инсталлеров блока нет.
+    #[serde(default)]
+    pub block_ru: Option<BlockRuState>,
+}
+
+/// Состояние block-ru: общий кусок `check --json` и `block-ru --json`.
+/// `in_force`/`leftover` — `null`, когда проверить не удалось (причина в
+/// `unverified`); до v6.8.0 `leftover`/`unverified` нет вовсе.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct BlockRuState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub in_force: Option<bool>,
+    #[serde(default)]
+    pub networks: Option<u32>,
+    #[serde(default)]
+    pub leftover: Option<bool>,
+    #[serde(default)]
+    pub unverified: Option<String>,
+}
+
+/// `block-ru [on|off|update] --json`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct BlockRuOut {
+    #[serde(flatten)]
+    pub state: BlockRuState,
+    #[serde(default)]
+    pub changed: Option<bool>,
+}
+
+/// `rename <old> <new> --json`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RenameOut {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub conf: Option<String>,
+    #[serde(default)]
+    pub qr: Option<String>,
+    #[serde(default)]
+    pub vpnuri: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at_error: Option<String>,
+}
+
+/// `expiry <name> set|extend|clear --json`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ExpiryOut {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    pub name: String,
+    pub action: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at_error: Option<String>,
+    #[serde(default)]
+    pub previous: Option<i64>,
+    #[serde(default)]
+    pub changed: bool,
+}
+
+/// `port <N> --json`. `ok:false` без `error` — частичный успех: порт сменён,
+/// но часть клиентов не перевыпущена (`failed > 0`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PortOut {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    pub old: u32,
+    pub new: u32,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub regenerated: Option<u32>,
+    #[serde(default)]
+    pub failed: Option<u32>,
+}
+
+/// `exit-ip <addr|off> --json`; пустая строка — выход по умолчанию.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ExitIpOut {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub exit_ip: String,
+    #[serde(default)]
+    pub changed: bool,
 }
 
 // --- restart / repair-module ---
@@ -521,6 +619,92 @@ mod tests {
         let r = parse_check(r#"{"command":"check","ok":true}"#).unwrap();
         assert_eq!(r.protocol, None);
         assert_eq!(r.protocol_error, None);
+    }
+
+    #[test]
+    fn parse_rename_ok() {
+        let s = r#"{"command":"rename","ok":true,"old":"alice","new":"bob","conf":"/c/bob.conf","qr":null,"vpnuri":"/c/bob.vpnuri","expires_at":1900000000,"expires_at_error":null}"#;
+        let o: RenameOut = serde_json::from_str(s).unwrap();
+        assert_eq!((o.old.as_str(), o.new.as_str()), ("alice", "bob"));
+        assert_eq!(o.conf.as_deref(), Some("/c/bob.conf"));
+        assert!(o.qr.is_none());
+        assert_eq!(o.expires_at, Some(1_900_000_000));
+    }
+
+    #[test]
+    fn parse_expiry_ok() {
+        let s = r#"{"command":"expiry","ok":true,"name":"alice","action":"set","expires_at":1900000000,"expires_at_error":null,"previous":null,"changed":true,"extra":1}"#;
+        let o: ExpiryOut = serde_json::from_str(s).unwrap();
+        assert_eq!(o.action, "set");
+        assert_eq!(o.previous, None);
+        assert_eq!(o.expires_at, Some(1_900_000_000));
+        assert!(o.changed);
+    }
+
+    #[test]
+    fn parse_block_ru_v680() {
+        let s = r#"{"command":"block-ru","ok":true,"enabled":true,"in_force":null,"active":true,"rule":true,"rule_first":true,"networks":1234,"leftover":false,"unverified":"xtables-lock","changed":false}"#;
+        let o: BlockRuOut = serde_json::from_str(s).unwrap();
+        assert!(o.state.enabled);
+        assert_eq!(o.state.in_force, None);
+        assert_eq!(o.state.networks, Some(1234));
+        assert_eq!(o.state.leftover, Some(false));
+        assert_eq!(o.state.unverified.as_deref(), Some("xtables-lock"));
+        assert_eq!(o.changed, Some(false));
+    }
+
+    #[test]
+    fn parse_block_ru_v6310() {
+        let s = r#"{"command":"block-ru","ok":true,"enabled":false,"in_force":false,"networks":0,"changed":true}"#;
+        let o: BlockRuOut = serde_json::from_str(s).unwrap();
+        assert!(!o.state.enabled);
+        assert_eq!(o.state.in_force, Some(false));
+        assert_eq!(o.state.networks, Some(0));
+        assert_eq!(o.state.leftover, None);
+        assert_eq!(o.state.unverified, None);
+        assert_eq!(o.changed, Some(true));
+    }
+
+    #[test]
+    fn parse_port_changed_partial() {
+        let s = r#"{"command":"port","ok":false,"old":51820,"new":443,"changed":true,"regenerated":3,"failed":1}"#;
+        let o: PortOut = serde_json::from_str(s).unwrap();
+        assert_eq!(o.ok, Some(false));
+        assert_eq!((o.old, o.new), (51820, 443));
+        assert!(o.changed);
+        assert_eq!((o.regenerated, o.failed), (Some(3), Some(1)));
+    }
+
+    #[test]
+    fn parse_port_unchanged_init_synced() {
+        let s = r#"{"command":"port","ok":true,"old":443,"new":443,"changed":false,"init_synced":true}"#;
+        let o: PortOut = serde_json::from_str(s).unwrap();
+        assert!(!o.changed);
+        assert_eq!(o.regenerated, None);
+        assert_eq!(o.failed, None);
+    }
+
+    #[test]
+    fn parse_exit_ip_off() {
+        let s = r#"{"command":"exit-ip","ok":true,"exit_ip":"","changed":true}"#;
+        let o: ExitIpOut = serde_json::from_str(s).unwrap();
+        assert_eq!(o.exit_ip, "");
+        assert!(o.changed);
+    }
+
+    #[test]
+    fn parse_check_v680_extras() {
+        let s = r#"{"command":"check","ok":true,"endpoint":"203.0.113.7","exit_ip":null,"block_ru":{"enabled":true,"in_force":null,"networks":null,"leftover":false,"unverified":"xtables-lock"}}"#;
+        let r = parse_check(s).unwrap();
+        assert_eq!(r.endpoint.as_deref(), Some("203.0.113.7"));
+        assert_eq!(r.exit_ip, None);
+        let b = r.block_ru.unwrap();
+        assert!(b.enabled);
+        assert_eq!(b.in_force, None);
+        assert_eq!(b.networks, None);
+        assert_eq!(b.unverified.as_deref(), Some("xtables-lock"));
+        // Старый инсталлер: блока нет.
+        assert!(parse_check(r#"{"ok":true}"#).unwrap().block_ru.is_none());
     }
 
     #[test]

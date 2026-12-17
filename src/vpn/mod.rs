@@ -150,6 +150,86 @@ fn envelope_failure(command: &str, out: &str) -> Option<crate::error::Error> {
     })
 }
 
+/// Таймаут долгих операций (секунды): скачивание списка сетей block-ru, смена
+/// порта и адреса выхода перезапускают сервис и перевыпускают файлы клиентов.
+pub const LONG_OP_TIMEOUT_SECS: u64 = 1200;
+
+/// Операция над сроком клиента; строка срока уже прошла `validate_expiry`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExpiryOp {
+    Set(String),
+    Extend(String),
+    Clear,
+}
+
+/// Подкоманда `block-ru` с изменением состояния.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlockRuOp {
+    On,
+    Off,
+    Update,
+}
+
+/// Сопоставляет строку `error` аварийного конверта с типизированным отказом
+/// (по префиксам и суффиксам; тексты — `_JSON_ERR` инсталлера v6.8.0).
+/// `client not found` сюда не входит: он зависит от имени клиента.
+pub fn classify_refusal(error: &str) -> Option<crate::error::Refusal> {
+    use crate::error::Refusal as R;
+    let e = error.trim();
+    if e.ends_with("rollback incomplete") {
+        return Some(R::RollbackIncomplete);
+    }
+    if e.ends_with("rolled back") {
+        return Some(R::RolledBack);
+    }
+    const PREFIXES: [(&str, R); 18] = [
+        ("client already exists", R::NameTaken),
+        ("files of the new name already exist", R::NameTaken),
+        ("client files are in both folders", R::BothFolders),
+        ("client has no expiry", R::NoExpiry),
+        ("expiry unreadable", R::ExpiryUnreadable),
+        ("expiry written, cron not installed", R::CronMissing),
+        ("config locked", R::ConfigBusy),
+        ("config lock timeout", R::ConfigBusy),
+        ("cannot open config lock", R::ConfigBusy),
+        ("port busy", R::PortBusy),
+        ("invalid port", R::PortInvalid),
+        ("exit address not on an interface", R::ExitNotOnInterface),
+        ("exit address equals entry address", R::ExitEqualsEntry),
+        ("exit address with IPv6 tunnel", R::ExitWithIpv6),
+        ("invalid exit address", R::ExitInvalid),
+        (
+            "list of Russian networks not downloaded",
+            R::BlockRuNotDownloaded,
+        ),
+        ("block-ru is off", R::BlockRuOff),
+        ("block-ru lock busy", R::BlockRuBusy),
+    ];
+    for (prefix, r) in PREFIXES {
+        if e.starts_with(prefix) {
+            return Some(r);
+        }
+    }
+    e.starts_with("block-ru removed incompletely")
+        .then_some(R::BlockRuIncomplete)
+}
+
+/// Аварийный конверт → ошибка: известный отказ — `Refused`, `client not found`
+/// — `ClientNotFound(name)` (если имя известно), остальное — прежний
+/// `ScriptFailed` с причиной в журнале.
+fn refusal_failure(command: &str, out: &str, name: Option<&str>) -> Option<crate::error::Error> {
+    use crate::error::Error;
+    let env = wire::try_error_envelope(out)?;
+    if let Some(r) = classify_refusal(&env.error) {
+        tracing::warn!(command, error = %env.error, rc = env.rc, "отказ инсталлера");
+        return Some(Error::Refused(r));
+    }
+    if let (Some(n), true) = (name, env.error.trim() == "client not found") {
+        return Some(Error::ClientNotFound(n.to_string()));
+    }
+    envelope_failure(command, out)
+}
+
 impl Vpn {
     pub fn from_config(cfg: &Config) -> Vpn {
         Vpn {
@@ -1024,6 +1104,131 @@ impl Vpn {
     /// Пустой вывод — ошибка: диагностика всегда что-то печатает.
     pub async fn diagnose(&self) -> Result<String> {
         let (out, _code) = run(&self.spec(), &["diagnose"]).await?;
+        if out.trim().is_empty() {
+            return Err(crate::error::Error::Parse("пустой вывод diagnose".into()));
+        }
+        Ok(out)
+    }
+
+    /// Запускает команду с JSON-конвертом и разбирает ответ в `T`. Аварийный
+    /// конверт проверяется первым; пустой stdout — сбой скрипта.
+    async fn run_json<T: serde::de::DeserializeOwned>(
+        &self,
+        timeout_secs: u64,
+        command: &str,
+        args: &[&str],
+        name: Option<&str>,
+    ) -> Result<T> {
+        let spec = RunSpec {
+            script: &self.script,
+            sudo_prefix: &self.sudo_prefix,
+            timeout_secs,
+            extra_env: &[("AWG_STRICT_CONFIRM", "1")],
+        };
+        let (out, code) = run(&spec, args).await?;
+        if out.trim().is_empty() {
+            return Err(crate::error::Error::ScriptFailed {
+                code: Some(code),
+                stderr: format!("{command}: пустой stdout (exit {code})"),
+            });
+        }
+        if let Some(e) = refusal_failure(command, &out, name) {
+            return Err(e);
+        }
+        serde_json::from_str(&out)
+            .map_err(|e| crate::error::Error::Parse(format!("{command}: {e}")))
+    }
+
+    /// Переименовывает клиента (`rename <old> <new> --json --yes`).
+    pub async fn rename(&self, old: &str, new: &str) -> Result<wire::RenameOut> {
+        let old =
+            validate::validate_name(old).map_err(|e| crate::error::Error::Parse(e.to_string()))?;
+        let new =
+            validate::validate_name(new).map_err(|e| crate::error::Error::Parse(e.to_string()))?;
+        let args = ["rename", &old, &new, "--json", "--yes"];
+        self.run_json(self.timeout_secs, "rename", &args, Some(&old))
+            .await
+    }
+
+    /// Задаёт, продлевает или снимает срок клиента (`expiry <name> ... --json --yes`).
+    pub async fn expiry(&self, name: &str, op: ExpiryOp) -> Result<wire::ExpiryOut> {
+        let name =
+            validate::validate_name(name).map_err(|e| crate::error::Error::Parse(e.to_string()))?;
+        let mut args: Vec<&str> = vec!["expiry", &name];
+        match &op {
+            ExpiryOp::Set(d) => args.extend(["set", d]),
+            ExpiryOp::Extend(d) => args.extend(["extend", d]),
+            ExpiryOp::Clear => args.push("clear"),
+        }
+        args.extend(["--json", "--yes"]);
+        self.run_json(self.timeout_secs, "expiry", &args, Some(&name))
+            .await
+    }
+
+    /// Состояние запрета российских адресов (`block-ru --json`, без `--yes`).
+    pub async fn block_ru_status(&self) -> Result<wire::BlockRuOut> {
+        self.run_json(self.timeout_secs, "block-ru", &["block-ru", "--json"], None)
+            .await
+    }
+
+    /// Включает, выключает или обновляет запрет; `on`/`update` качают список — долгий таймаут.
+    pub async fn block_ru(&self, op: BlockRuOp) -> Result<wire::BlockRuOut> {
+        let (sub, timeout) = match op {
+            BlockRuOp::On => ("on", LONG_OP_TIMEOUT_SECS),
+            BlockRuOp::Update => ("update", LONG_OP_TIMEOUT_SECS),
+            BlockRuOp::Off => ("off", self.timeout_secs),
+        };
+        let args = ["block-ru", sub, "--json", "--yes"];
+        self.run_json(timeout, "block-ru", &args, None).await
+    }
+
+    /// Меняет порт сервера (`port <N> --json --yes`). Частичный успех
+    /// (`ok:false` без `error`, порт сменён, `failed > 0`) — это `Ok`.
+    pub async fn set_port(&self, port: u32) -> Result<wire::PortOut> {
+        let p = port.to_string();
+        let args = ["port", &p, "--json", "--yes"];
+        let spec = RunSpec {
+            script: &self.script,
+            sudo_prefix: &self.sudo_prefix,
+            timeout_secs: LONG_OP_TIMEOUT_SECS,
+            extra_env: &[("AWG_STRICT_CONFIRM", "1")],
+        };
+        let (out, code) = run(&spec, &args).await?;
+        if out.trim().is_empty() {
+            return Err(crate::error::Error::ScriptFailed {
+                code: Some(code),
+                stderr: format!("port: пустой stdout (exit {code})"),
+            });
+        }
+        // Аварийный конверт не содержит old/new — в PortOut он не разберётся,
+        // а частичный успех разберётся: пробуем PortOut первым.
+        if let Ok(o) = serde_json::from_str::<wire::PortOut>(&out) {
+            return Ok(o);
+        }
+        if let Some(e) = refusal_failure("port", &out, None) {
+            return Err(e);
+        }
+        Err(crate::error::Error::Parse("port: неизвестный ответ".into()))
+    }
+
+    /// Задаёт адрес выхода клиентов (`exit-ip <addr|off> --json --yes`).
+    pub async fn set_exit_ip(&self, ip: Option<std::net::Ipv4Addr>) -> Result<wire::ExitIpOut> {
+        let value = ip.map_or_else(|| "off".to_string(), |a| a.to_string());
+        let args = ["exit-ip", &value, "--json", "--yes"];
+        self.run_json(LONG_OP_TIMEOUT_SECS, "exit-ip", &args, None)
+            .await
+    }
+
+    /// `diagnose --carrier=<id>`: отчёт возвращается независимо от кода выхода.
+    /// Идентификатор должен быть в списке, который инсталлер объявил в `--help`.
+    pub async fn diagnose_carrier(&self, carrier: &str) -> Result<String> {
+        if !self.caps().await.carriers.iter().any(|c| c == carrier) {
+            return Err(crate::error::Error::Parse(
+                "diagnose: неизвестный оператор".into(),
+            ));
+        }
+        let flag = format!("--carrier={carrier}");
+        let (out, _code) = run(&self.spec(), &["diagnose", &flag]).await?;
         if out.trim().is_empty() {
             return Err(crate::error::Error::Parse("пустой вывод diagnose".into()));
         }
@@ -2787,5 +2992,239 @@ echo '{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[
             CAP_UNKNOWN,
             "сбой запуска не должен попадать в кэш"
         );
+    }
+
+    /// Заглушка: пишет argv (по строке на вызов) в `argv.log` и печатает `json`.
+    fn argv_stub(json: &str) -> String {
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/argv.log\"\ncat <<'EOF'\n{json}\nEOF\n"
+        )
+    }
+
+    fn argv_log(d: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(d.path().join("argv.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn classify_refusal_maps_known_errors() {
+        use crate::error::Refusal as R;
+        let cases = [
+            ("client already exists", R::NameTaken),
+            ("files of the new name already exist", R::NameTaken),
+            ("client files are in both folders", R::BothFolders),
+            ("client has no expiry", R::NoExpiry),
+            ("expiry unreadable", R::ExpiryUnreadable),
+            ("expiry written, cron not installed", R::CronMissing),
+            ("config locked", R::ConfigBusy),
+            ("config lock timeout", R::ConfigBusy),
+            ("cannot open config lock", R::ConfigBusy),
+            ("port busy", R::PortBusy),
+            ("invalid port", R::PortInvalid),
+            ("restart on the new port failed, rolled back", R::RolledBack),
+            (
+                "start with the new exit address failed, rollback incomplete",
+                R::RollbackIncomplete,
+            ),
+            ("exit address not on an interface", R::ExitNotOnInterface),
+            ("exit address equals entry address", R::ExitEqualsEntry),
+            ("exit address with IPv6 tunnel", R::ExitWithIpv6),
+            ("invalid exit address", R::ExitInvalid),
+            (
+                "list of Russian networks not downloaded",
+                R::BlockRuNotDownloaded,
+            ),
+            ("block-ru is off", R::BlockRuOff),
+            ("block-ru lock busy", R::BlockRuBusy),
+            ("block-ru removed incompletely", R::BlockRuIncomplete),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_refusal(text), Some(want), "{text}");
+        }
+        assert_eq!(classify_refusal("rename failed, nothing changed"), None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn rename_passes_yes_and_json() {
+        let stub = argv_stub(
+            r#"{"command":"rename","ok":true,"old":"alice","new":"bob","conf":"/c/bob.conf","qr":null,"vpnuri":null,"expires_at":null,"expires_at_error":null}"#,
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        let out = vpn.rename("alice", "bob").await.unwrap();
+        assert_eq!(out.new, "bob");
+        assert_eq!(argv_log(&d).trim(), "rename alice bob --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn rename_name_taken_is_refused() {
+        let stub =
+            argv_stub(r#"{"command":"rename","ok":false,"error":"client already exists","rc":1}"#);
+        let (_d, vpn) = vpn_with_script(&stub);
+        let err = vpn.rename("alice", "bob").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::Refused(crate::error::Refusal::NameTaken)
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn rename_client_not_found_names_old() {
+        let stub =
+            argv_stub(r#"{"command":"rename","ok":false,"error":"client not found","rc":1}"#);
+        let (_d, vpn) = vpn_with_script(&stub);
+        let err = vpn.rename("alice", "bob").await.unwrap_err();
+        assert!(
+            matches!(&err, crate::error::Error::ClientNotFound(n) if n == "alice"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unknown_error_stays_script_failed() {
+        let stub = argv_stub(r#"{"command":"rename","ok":false,"error":"boom","rc":1}"#);
+        let (_d, vpn) = vpn_with_script(&stub);
+        let err = vpn.rename("alice", "bob").await.unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ScriptFailed { code: Some(1), .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn expiry_extend_args() {
+        let stub = argv_stub(
+            r#"{"command":"expiry","ok":true,"name":"alice","action":"extend","expires_at":1900000000,"expires_at_error":null,"previous":null,"changed":true}"#,
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        let out = vpn
+            .expiry("alice", ExpiryOp::Extend("30d".into()))
+            .await
+            .unwrap();
+        assert_eq!(out.action, "extend");
+        assert_eq!(argv_log(&d).trim(), "expiry alice extend 30d --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn expiry_clear_args() {
+        let stub = argv_stub(
+            r#"{"command":"expiry","ok":true,"name":"alice","action":"clear","expires_at":null,"expires_at_error":null,"previous":1900000000,"changed":true}"#,
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        vpn.expiry("alice", ExpiryOp::Clear).await.unwrap();
+        assert_eq!(argv_log(&d).trim(), "expiry alice clear --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_port_partial_is_ok_with_failed() {
+        let stub = argv_stub(
+            r#"{"command":"port","ok":false,"old":51820,"new":443,"changed":true,"regenerated":3,"failed":1}"#,
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        let out = vpn.set_port(443).await.unwrap();
+        assert_eq!(out.failed, Some(1));
+        assert!(out.changed);
+        assert_eq!(argv_log(&d).trim(), "port 443 --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_port_busy_is_refused() {
+        let stub = argv_stub(r#"{"command":"port","ok":false,"error":"port busy","rc":1}"#);
+        let (_d, vpn) = vpn_with_script(&stub);
+        let err = vpn.set_port(443).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::Refused(crate::error::Refusal::PortBusy)
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_exit_ip_off_args() {
+        let stub = argv_stub(r#"{"command":"exit-ip","ok":true,"exit_ip":"","changed":true}"#);
+        let (d, vpn) = vpn_with_script(&stub);
+        let out = vpn.set_exit_ip(None).await.unwrap();
+        assert_eq!(out.exit_ip, "");
+        assert_eq!(argv_log(&d).trim(), "exit-ip off --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn set_exit_ip_addr_args() {
+        let stub =
+            argv_stub(r#"{"command":"exit-ip","ok":true,"exit_ip":"203.0.113.9","changed":true}"#);
+        let (d, vpn) = vpn_with_script(&stub);
+        vpn.set_exit_ip(Some("203.0.113.9".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(argv_log(&d).trim(), "exit-ip 203.0.113.9 --json --yes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn block_ru_status_has_no_yes_and_ops_have() {
+        let stub = argv_stub(
+            r#"{"command":"block-ru","ok":true,"enabled":true,"in_force":true,"networks":10,"changed":false}"#,
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        let st = vpn.block_ru_status().await.unwrap();
+        assert!(st.state.enabled);
+        vpn.block_ru(BlockRuOp::Off).await.unwrap();
+        vpn.block_ru(BlockRuOp::Update).await.unwrap();
+        assert_eq!(
+            argv_log(&d).trim(),
+            "block-ru --json\nblock-ru off --json --yes\nblock-ru update --json --yes"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn block_ru_off_is_refused() {
+        let stub =
+            argv_stub(r#"{"command":"block-ru","ok":false,"error":"block-ru is off","rc":1}"#);
+        let (_d, vpn) = vpn_with_script(&stub);
+        let err = vpn.block_ru(BlockRuOp::Update).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::Refused(crate::error::Refusal::BlockRuOff)
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn diagnose_carrier_rejects_unknown() {
+        let (d, vpn) = vpn_with_script(&argv_stub("DIAG"));
+        let err = vpn.diagnose_carrier("evil;rm").await.unwrap_err();
+        assert!(matches!(err, crate::error::Error::Parse(_)), "got {err:?}");
+        // скрипт мог вызываться только ради --help, но не ради diagnose
+        assert!(!argv_log(&d).contains("diagnose"), "{}", argv_log(&d));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn diagnose_carrier_known_passes_flag() {
+        let stub = format!(
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/argv.log\"\ncase \"$1\" in --help) cat <<'EOF'\n{}\nEOF\n;; *) echo DIAG; exit 1;; esac\n",
+            help_v680(true)
+        );
+        let (d, vpn) = vpn_with_script(&stub);
+        let out = vpn.diagnose_carrier("tele2_msk").await.unwrap();
+        assert!(out.contains("DIAG"));
+        assert!(argv_log(&d).contains("diagnose --carrier=tele2_msk"));
     }
 }

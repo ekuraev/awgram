@@ -30,6 +30,32 @@ pub enum Error {
     BackupNotFound,
     #[error("недостаточно места: нужно {need} байт, свободно {free}")]
     BackupNoSpace { need: u64, free: u64 },
+    #[error("инсталлер отказал: {0:?}")]
+    Refused(Refusal),
+}
+
+/// Типизированный отказ инсталлера (по строке `error` аварийного конверта):
+/// ожидаемая ситуация, а не сбой — UI объясняет её человеческим текстом.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    NameTaken,
+    BothFolders,
+    NoExpiry,
+    ExpiryUnreadable,
+    CronMissing,
+    ConfigBusy,
+    PortBusy,
+    PortInvalid,
+    RolledBack,
+    RollbackIncomplete,
+    ExitNotOnInterface,
+    ExitEqualsEntry,
+    ExitWithIpv6,
+    ExitInvalid,
+    BlockRuNotDownloaded,
+    BlockRuOff,
+    BlockRuBusy,
+    BlockRuIncomplete,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,6 +81,7 @@ impl Error {
             Error::BackupUnreadable(_) => "❌ Архив бэкапа недоступен для чтения.",
             Error::BackupNotFound => "⚠️ Бэкап не найден.",
             Error::BackupNoSpace { .. } => "❌ Недостаточно места на диске для бэкапа.",
+            Error::Refused(_) => "⚠️ Инсталлер отклонил операцию.",
         }
     }
 }
