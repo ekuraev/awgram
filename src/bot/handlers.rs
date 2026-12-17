@@ -627,10 +627,6 @@ pub(super) async fn edit_or_send(
     }
 }
 
-/// Индикатор «⏳ …» на месте нажатой кнопки: длительная операция не плодит
-/// отдельное сообщение, которое потом надо удалять. Возвращает id сообщения,
-/// РЕАЛЬНО показывающего прогресс — исходного (обычный случай) или нового,
-/// если отредактировать не вышло. Дальше работают именно с ним.
 /// Экран правки срока: текущий срок (как на карточке клиента) и меню.
 async fn show_expiry_edit(
     bot: &Bot,
@@ -754,6 +750,10 @@ async fn apply_client_expiry(
     edit_or_send(bot, chat, pid, text, card).await;
 }
 
+/// Индикатор «⏳ …» на месте нажатой кнопки: длительная операция не плодит
+/// отдельное сообщение, которое потом надо удалять. Возвращает id сообщения,
+/// РЕАЛЬНО показывающего прогресс — исходного (обычный случай) или нового,
+/// если отредактировать не вышло. Дальше работают именно с ним.
 pub(super) async fn progress(
     bot: &Bot,
     chat: ChatId,
@@ -1752,6 +1752,9 @@ async fn message_handler(
             // Блокировка реестра — на всё «rename на сервере → rename в базе»:
             // иначе сборщик, прочитавший stats до переименования, воскресит
             // старое имя. Сообщения в Telegram — уже после её снятия.
+            // Раз сервер переименовал, любая строка `new` в базе устарела
+            // (удалённый клиент, которого коллектор ещё не пометил): база
+            // отодвигает её в `new#<id>`.
             let outcome = {
                 let _roster = vpn.roster_lock().lock().await;
                 match vpn.rename(&old, &new).await {
@@ -4329,7 +4332,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 i18n::menu_title(lang),
-                menu::main_menu(lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await),
             )
             .await;
         }
@@ -5392,6 +5395,37 @@ mod tests {
         assert!(!s.notify_ok);
         let s = apply_sched_field(s, SchedField::IncludeDb);
         assert!(!s.include_db);
+    }
+
+    #[test]
+    fn home_menu_for_group_admin_has_no_owner_buttons() {
+        let caps = crate::vpn::InstallerCaps {
+            rename: true,
+            expiry: true,
+            block_ru: true,
+            port: true,
+            exit_ip: true,
+            carriers: vec!["mts".into()],
+        };
+        for lang in [Lang::Ru, Lang::En] {
+            let kb = home_menu(&Role::GroupAdmin(vec![1, 2]), lang, &caps);
+            let data: Vec<String> = kb
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .filter_map(|b| match &b.kind {
+                    teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!data.is_empty());
+            assert!(!data.contains(&"net".to_string()));
+        }
+        let owner = home_menu(&Role::Owner, Lang::Ru, &caps);
+        assert!(owner.inline_keyboard.iter().flatten().any(|b| matches!(
+            &b.kind,
+            teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == "net"
+        )));
     }
 
     #[test]
