@@ -1909,6 +1909,12 @@ pub fn check_card(lang: Lang, r: &crate::vpn::wire::CheckReport) -> String {
             ));
             lines.extend(generation_line(lang, r));
             lines.push(format!("👥 Клиентов: {}", r.clients.total));
+            if !r.clients.in_both_folders.is_empty() {
+                lines.push(format!(
+                    "⚠️ Файлы клиентов в двух папках: {} — перевыпуск, правка и бэкап откажут, пока не останется одна копия",
+                    html_escape(&r.clients.in_both_folders.join(", "))
+                ));
+            }
             let fw = if !r.firewall.ufw_active {
                 "⚠️ UFW: не активен".to_string()
             } else if !r.firewall.port_allowed {
@@ -1969,6 +1975,12 @@ pub fn check_card(lang: Lang, r: &crate::vpn::wire::CheckReport) -> String {
             ));
             lines.extend(generation_line(lang, r));
             lines.push(format!("👥 Clients: {}", r.clients.total));
+            if !r.clients.in_both_folders.is_empty() {
+                lines.push(format!(
+                    "⚠️ Client files in both folders: {} — regen, edits and backup will fail until only one copy is left",
+                    html_escape(&r.clients.in_both_folders.join(", "))
+                ));
+            }
             let fw = if !r.firewall.ufw_active {
                 "⚠️ UFW: inactive".to_string()
             } else if !r.firewall.port_allowed {
@@ -2857,7 +2869,10 @@ mod tests {
                 listening: true,
             },
             module: crate::vpn::wire::ModuleBlock { loaded: true },
-            clients: crate::vpn::wire::ClientsBlock { total: 5 },
+            clients: crate::vpn::wire::ClientsBlock {
+                total: 5,
+                ..Default::default()
+            },
             firewall: crate::vpn::wire::FirewallBlock {
                 ufw_active: true,
                 port_allowed: true,
@@ -2908,6 +2923,35 @@ mod tests {
         // Старый инсталлер без поля: строки поколения нет вовсе.
         assert!(!check_card(Lang::Ru, &base).contains("Поколение"));
         assert!(!check_card(Lang::En, &base).contains("generation"));
+    }
+
+    #[test]
+    fn check_card_names_clients_in_both_folders() {
+        use crate::vpn::wire::{CheckReport, ClientsBlock};
+        // Инсталлер v6.6.0+: файлы клиента и в clients_dir, и в clients/.
+        let r = CheckReport {
+            ok: true,
+            clients: ClientsBlock {
+                total: 2,
+                in_both_folders: vec!["alice".into(), "<b>".into()],
+            },
+            ..Default::default()
+        };
+        let ru = check_card(Lang::Ru, &r);
+        assert!(
+            ru.contains("⚠️") && ru.contains("alice") && ru.contains("&lt;b&gt;"),
+            "{ru}"
+        );
+        assert!(ru.contains("двух папках"), "{ru}");
+        let en = check_card(Lang::En, &r);
+        assert!(en.contains("alice") && en.contains("both folders"), "{en}");
+        // Поля нет (инсталлер старше) или список пуст — строки нет.
+        let none = CheckReport {
+            ok: true,
+            ..Default::default()
+        };
+        assert!(!check_card(Lang::Ru, &none).contains("двух папках"));
+        assert!(!check_card(Lang::En, &none).contains("both folders"));
     }
 
     #[test]

@@ -640,15 +640,31 @@ impl Vpn {
         }
     }
 
-    /// Повторная выдача уже созданных файлов клиента из `clients_dir` (для кнопки «📄 Конфиг»
+    /// Папка файлов клиента (`.conf`, `.png`, `.vpnuri`). Инсталлер v6.6.0 с
+    /// `--clients-subdir` кладёт их в `clients_dir/clients`, иначе — прямо в
+    /// `clients_dir`. Порядок тот же, что у `awg_client_dir` инсталлера: папка,
+    /// где лежит `.conf`, `clients/` раньше корня. `.conf` нет нигде — корень
+    /// (вызывающий всё равно сообщит, что файлов нет). `name` уже проверен.
+    /// Метка срока (`expiry/`) и бэкапы (`backups/`) в подпапку не переезжают.
+    fn client_files_dir(&self, name: &str) -> PathBuf {
+        let sub = self.clients_dir.join("clients");
+        if sub.join(format!("{name}.conf")).exists() {
+            sub
+        } else {
+            self.clients_dir.clone()
+        }
+    }
+
+    /// Повторная выдача уже созданных файлов клиента (для кнопки «📄 Конфиг»
     /// и как последний шаг `add`). Только `.conf` обязателен — QR (`.png`) и ссылка
     /// (`.vpnuri`) создаются скриптом условно (например, если `qrencode` не установлен).
     pub fn existing_files(&self, name: &str) -> Result<AddResult> {
         let name =
             validate::validate_name(name).map_err(|e| crate::error::Error::Parse(e.to_string()))?;
-        let conf = self.clients_dir.join(format!("{name}.conf"));
-        let qr = self.clients_dir.join(format!("{name}.png"));
-        let uri_path = self.clients_dir.join(format!("{name}.vpnuri"));
+        let dir = self.client_files_dir(&name);
+        let conf = dir.join(format!("{name}.conf"));
+        let qr = dir.join(format!("{name}.png"));
+        let uri_path = dir.join(format!("{name}.vpnuri"));
         if !conf.exists() {
             return Err(crate::error::Error::Parse(
                 "файлы клиента не найдены".into(),
@@ -691,7 +707,7 @@ impl Vpn {
             })
     }
 
-    /// Текущие AllowedIPs клиента из его `.conf` (`clients_dir/<name>.conf`).
+    /// Текущие AllowedIPs клиента из его `.conf` (см. `client_files_dir`).
     /// Нужны экрану выбора маршрутов, чтобы показать уже заданное значение и
     /// предзаполнить тумблеры. `list --json` этого поля не отдаёт, поэтому
     /// читаем файл — тот же источник, что и у `existing_files`/`client_expiry`.
@@ -709,11 +725,12 @@ impl Vpn {
         validate::endpoint_v4(&self.client_conf_value(name, "Endpoint")?)
     }
 
-    /// Значение ключа из `clients_dir/<name>.conf` (регистр ключа не важен).
-    /// None: файла нет, ключа нет или значение пустое.
+    /// Значение ключа из `.conf` клиента (папка — `client_files_dir`; регистр
+    /// ключа не важен). None: файла нет, ключа нет или значение пустое.
     fn client_conf_value(&self, name: &str, key: &str) -> Option<String> {
         let name = validate::validate_name(name).ok()?;
-        let raw = std::fs::read_to_string(self.clients_dir.join(format!("{name}.conf"))).ok()?;
+        let path = self.client_files_dir(&name).join(format!("{name}.conf"));
+        let raw = std::fs::read_to_string(path).ok()?;
         raw.lines()
             .filter_map(|l| l.split_once('='))
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
@@ -1458,6 +1475,40 @@ exit 1
     }
 
     #[test]
+    fn existing_files_finds_clients_subdir() {
+        // Инсталлер v6.6.0 с --clients-subdir кладёт файлы в clients/.
+        let (dir, vpn) = vpn_with_script("#!/bin/sh\n");
+        let sub = dir.path().join("clients");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("alice.conf"), "conf").unwrap();
+        std::fs::write(sub.join("alice.vpnuri"), "vpn://sub\n").unwrap();
+        let res = vpn.existing_files("alice").unwrap();
+        assert_eq!(std::path::Path::new(&res.conf_path), sub.join("alice.conf"));
+        assert_eq!(std::path::Path::new(&res.qr_path), sub.join("alice.png"));
+        assert_eq!(res.uri, "vpn://sub");
+    }
+
+    #[test]
+    fn existing_files_prefers_clients_subdir_like_installer() {
+        // .conf в обеих папках: инсталлер (awg_client_dir) берёт clients/.
+        let (dir, vpn) = vpn_with_script("#!/bin/sh\n");
+        let sub = dir.path().join("clients");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("alice.conf"), "old").unwrap();
+        std::fs::write(sub.join("alice.conf"), "new").unwrap();
+        let res = vpn.existing_files("alice").unwrap();
+        assert_eq!(std::path::Path::new(&res.conf_path), sub.join("alice.conf"));
+        // Без .conf в clients/ (там только остаток QR) — файлы в корне.
+        std::fs::write(sub.join("bob.png"), "png").unwrap();
+        std::fs::write(dir.path().join("bob.conf"), "conf").unwrap();
+        let res = vpn.existing_files("bob").unwrap();
+        assert_eq!(
+            std::path::Path::new(&res.conf_path),
+            dir.path().join("bob.conf")
+        );
+    }
+
+    #[test]
     fn existing_files_errors_when_missing() {
         let (_d, vpn) = vpn_with_script("#!/bin/sh\n");
         assert!(matches!(
@@ -2182,6 +2233,23 @@ echo '{"ok":true,"added":0,"failed":0,"applied":false,"results":[]}'
         assert!(vpn.client_endpoint_v4("bob").is_none());
         assert!(vpn.client_endpoint_v4("carol").is_none());
         assert!(vpn.client_endpoint_v4("../etc/passwd").is_none());
+    }
+
+    #[test]
+    fn client_conf_values_read_from_clients_subdir() {
+        let (dir, vpn) = vpn_with_script("#!/bin/sh\n");
+        let sub = dir.path().join("clients");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(
+            sub.join("alice.conf"),
+            "[Peer]\nAllowedIPs = 10.0.0.0/8\nEndpoint = 203.0.113.7:51820\n",
+        )
+        .unwrap();
+        assert_eq!(vpn.client_allowed_ips("alice").unwrap(), "10.0.0.0/8");
+        assert_eq!(
+            vpn.client_endpoint_v4("alice"),
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 7))
+        );
     }
 
     #[test]

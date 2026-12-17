@@ -226,6 +226,11 @@ pub struct ModuleBlock {
 pub struct ClientsBlock {
     #[serde(default)]
     pub total: u32,
+    /// Клиенты, чьи файлы лежат и в `clients_dir`, и в `clients_dir/clients`
+    /// (инсталлер v6.6.0+): `regen`, `modify`, `rename` и `backup` для них
+    /// отказывают, пока не останется одна копия. У старых инсталлеров поля нет.
+    #[serde(default)]
+    pub in_both_folders: Vec<String>,
 }
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct FirewallBlock {
@@ -516,6 +521,31 @@ mod tests {
         let r = parse_check(r#"{"command":"check","ok":true}"#).unwrap();
         assert_eq!(r.protocol, None);
         assert_eq!(r.protocol_error, None);
+    }
+
+    #[test]
+    fn parse_check_v680_envelope() {
+        // Конверт v6.8.0 целиком: аддитивные поля v6.4.0–v6.8.0 (версии,
+        // endpoint/exit_ip — null, block_ru с непроверенным in_force:null,
+        // clients.in_both_folders) разбор не ломают.
+        let s = r#"{"command":"check","ok":true,"service":{"unit":"awg-quick@awg0","active":true},"interface":{"name":"awg0","present":true,"mtu":1280,"addresses":["10.9.9.1/24"]},"port":{"number":39743,"proto":"udp","listening":true,"source":"conf","init_mismatch":false},"module":{"loaded":true,"version":"1.0"},"clients":{"total":3,"in_both_folders":["alice"]},"firewall":{"ufw_active":true,"port_allowed":true},"protocol":"3.1","protocol_error":null,"script_version":"6.8.0","common_version":"6.8.0","endpoint":null,"exit_ip":null,"block_ru":{"enabled":true,"in_force":null,"networks":null,"leftover":false,"unverified":"xtables-lock"}}"#;
+        let r = parse_check(s).unwrap();
+        assert_eq!(r.clients.total, 3);
+        assert_eq!(r.clients.in_both_folders, vec!["alice".to_string()]);
+        assert_eq!(r.protocol.as_deref(), Some("3.1"));
+        // Без поля (инсталлер старше v6.6.0) — пустой список.
+        let old = parse_check(r#"{"command":"check","ok":true,"clients":{"total":1}}"#).unwrap();
+        assert!(old.clients.in_both_folders.is_empty());
+    }
+
+    #[test]
+    fn parse_list_v670_dir_field_is_ignored() {
+        // v6.7.0 добавила в каждую запись list --json поле dir; бот находит
+        // папку файлов сам (как awg_client_dir), поле разбор не ломает.
+        let s = r#"[{"name":"alice","ip":"10.9.9.2","client_ipv6":"","status":"active","status_code":"active","expires_at":null,"expires_at_error":null,"dir":"/root/awg/clients"}]"#;
+        let list = crate::vpn::model::parse_client_list(s).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "alice");
     }
 
     #[test]
