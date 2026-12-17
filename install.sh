@@ -17,6 +17,9 @@ SETUP_CONF="$CFG_DIR/setup.conf"
 UNIT_FILE="/etc/systemd/system/awgram.service"
 SUDOERS_FILE="/etc/sudoers.d/awgram"
 SVC_USER="awgram"
+# Инсталлер AmneziaWG v6.8.0 с --conf-dir ставит рабочую папку не в /root/awg
+# и записывает её сюда (bivlked/amneziawg-installer#268). Переменная — для тестов.
+AWG_DIR_POINTER="${AWG_DIR_POINTER:-/etc/amneziawg-installer.dir}"
 
 UI_LANG=""; MODE=""; TOKEN=""; ADMINS=""; MANAGE_SCRIPT=""; CLIENTS_DIR=""
 PIN_VERSION=""; ASSUME_YES=0; NO_SYSTEMD=0; BINARY_FILE=""; PURGE=0; CHANNEL=""
@@ -108,6 +111,8 @@ MSG_RU[warn_acl_failed_backups]="Не удалось выставить ACL на
 MSG_EN[warn_acl_failed_backups]="Failed to set ACL on %s (filesystem without ACL support?) — run manually: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:r,g::-,o::- %s"
 MSG_RU[warn_installer_old]="Инсталлер %s старше v6.3.13: его архивы бэкапа создаются с chmod 600, и бот в hardened-режиме их не прочитает (bivlked/amneziawg-installer#256). Обновите инсталлер и повторите awgram-setup install --mode hardened."
 MSG_EN[warn_installer_old]="Installer %s is older than v6.3.13: its backup archives are created with chmod 600 and the bot cannot read them in hardened mode (bivlked/amneziawg-installer#256). Update the installer and rerun awgram-setup install --mode hardened."
+MSG_RU[warn_installer_clients_old]="Инсталлер %s старше v6.4.1: файлы клиентов, созданных или перевыпущенных после настройки ACL, бот в hardened-режиме не прочитает — конфиг, QR и ссылку такого клиента он не отправит (bivlked/amneziawg-installer#437). Обновите инсталлер; до тех пор права открывает повторный awgram-setup install --mode hardened."
+MSG_EN[warn_installer_clients_old]="Installer %s is older than v6.4.1: the bot in hardened mode cannot read the files of clients created or regenerated after the ACL setup — it will not send their config, QR or link (bivlked/amneziawg-installer#437). Update the installer; until then, rerunning awgram-setup install --mode hardened reopens the files."
 MSG_RU[warn_acl_failed_bot]="Не удалось выставить ACL на %s (ФС без поддержки ACL?) — вручную: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:rwx %s"
 MSG_EN[warn_acl_failed_bot]="Failed to set ACL on %s (filesystem without ACL support?) — run manually: setfacl -m u:%s:rwx %s && setfacl -d -m u:%s:rwx %s"
 MSG_RU[warn_dir_failed]="Не удалось создать каталог %s — проверьте права на родительский каталог и свободное место"
@@ -283,6 +288,26 @@ version_lt() { # 0, если $1 строго меньше $2 по компоне
   [ "$1" != "$2" ] || return 1
   first="$(printf '%s\n%s\n' "$1" "$2" | sort -V)"
   [ "${first%%$'\n'*}" = "$1" ]
+}
+
+default_manage_script() { # stdout=путь manage-скрипта по умолчанию
+  # Указатель рабочей папки инсталлера (v6.8.0, --conf-dir) читаем с теми же
+  # требованиями, что и сам manage: обычный файл root, закрытый для записи
+  # группе и другим, одна строка с абсолютным путём к существующему каталогу.
+  # Не подошёл — прежний путь: на сервере без --conf-dir указателя нет.
+  local f="$AWG_DIR_POINTER" d="" n
+  if [ -f "$f" ] && [ ! -L "$f" ] \
+     && [ -z "$(find "$f" -maxdepth 0 \( ! -user root -o -perm /022 \) 2>/dev/null)" ]; then
+    n="$(wc -l < "$f" 2>/dev/null)" || n=2
+    if [ "${n// /}" -le 1 ]; then
+      IFS= read -r d < "$f" || true
+      if [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] && [[ "$d" != */ ]] && [ -d "$d" ] && [ ! -L "$d" ]; then
+        printf '%s\n' "$d/manage_amneziawg.sh"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "/root/awg/manage_amneziawg.sh"
 }
 
 validate_script_path() { # полная проверка MANAGE_SCRIPT; die при нарушении
@@ -570,7 +595,7 @@ cmd_install() {
   fi
   [ -n "$ADMINS" ] || ADMINS="$(ask q_admins "")"
   validate_admins || die err_admins
-  [ -n "$MANAGE_SCRIPT" ] || MANAGE_SCRIPT="$(ask q_script "/root/awg/manage_amneziawg.sh")"
+  [ -n "$MANAGE_SCRIPT" ] || MANAGE_SCRIPT="$(ask q_script "$(default_manage_script)")"
   validate_script_path
   [ -n "$CLIENTS_DIR" ] || CLIENTS_DIR="$(dirname "$MANAGE_SCRIPT")"
   validate_path "$CLIENTS_DIR" || die err_bad_path "$CLIENTS_DIR"
@@ -624,7 +649,8 @@ awgram-setup — установка и управление awgram (Telegram-б�
   --mode root|hardened  режим сервиса: от root или отдельный пользователь+sudoers
   --token TOKEN         токен бота от @BotFather (пишется в /etc/awgram/env)
   --admins 1,2,3        Telegram ID администраторов через запятую
-  --script-path PATH    путь к manage_amneziawg.sh (по умолчанию /root/awg/manage_amneziawg.sh)
+  --script-path PATH    путь к manage_amneziawg.sh (по умолчанию — в папке из
+                        /etc/amneziawg-installer.dir, иначе /root/awg/manage_amneziawg.sh)
   --clients-dir PATH    каталог client-конфигов (по умолчанию каталог manage-скрипта)
   --version vX.Y.Z      установить конкретный релиз вместо последнего (канал не меняет)
   --channel stable|rc   канал обновлений, доступен с v0.7.0 (запоминается); канал rc
@@ -662,7 +688,8 @@ Flags (install; config accepts --token/--admins/--script-path):
   --mode root|hardened  service mode: run as root or dedicated user + sudoers
   --token TOKEN         bot token from @BotFather (written to /etc/awgram/env)
   --admins 1,2,3        comma-separated Telegram admin IDs
-  --script-path PATH    path to manage_amneziawg.sh (default /root/awg/manage_amneziawg.sh)
+  --script-path PATH    path to manage_amneziawg.sh (default: the directory from
+                        /etc/amneziawg-installer.dir, else /root/awg/manage_amneziawg.sh)
   --clients-dir PATH    client-config dir (default: the manage-script directory)
   --version vX.Y.Z      install a specific release instead of the latest (does not change the channel)
   --channel stable|rc   update channel, available since v0.7.0 (sticky); the rc
@@ -705,7 +732,8 @@ ID администраторов, путь к manage-скрипту. Скачи
   --token TOKEN         токен бота от @BotFather; безопаснее — переменной
                         окружения AWGRAM_TOKEN (не виден в ps и истории shell)
   --admins 1,2,3        Telegram ID администраторов через запятую
-  --script-path PATH    путь к manage_amneziawg.sh (по умолчанию /root/awg/manage_amneziawg.sh)
+  --script-path PATH    путь к manage_amneziawg.sh (по умолчанию — в папке из
+                        /etc/amneziawg-installer.dir, иначе /root/awg/manage_amneziawg.sh)
   --clients-dir PATH    каталог client-конфигов (по умолчанию каталог manage-скрипта)
   --version vX.Y.Z      конкретный релиз вместо последнего (канал не меняет)
   --channel stable|rc   канал обновлений (запоминается)
@@ -851,7 +879,8 @@ Flags:
   --token TOKEN         bot token from @BotFather; safer via the AWGRAM_TOKEN
                         environment variable (stays out of ps and shell history)
   --admins 1,2,3        comma-separated Telegram admin IDs
-  --script-path PATH    path to manage_amneziawg.sh (default /root/awg/manage_amneziawg.sh)
+  --script-path PATH    path to manage_amneziawg.sh (default: the directory from
+                        /etc/amneziawg-installer.dir, else /root/awg/manage_amneziawg.sh)
   --clients-dir PATH    client-config dir (default: the manage-script directory)
   --version vX.Y.Z      a specific release instead of the latest (does not change the channel)
   --channel stable|rc   update channel (sticky)
@@ -1105,7 +1134,7 @@ setup_acl() {
   fi
 }
 
-warn_if_installer_old() { # архив бэкапа читает сервис — это работает с инсталлера v6.3.13
+warn_if_installer_old() { # архив бэкапа (с v6.3.13) и файлы новых клиентов (с v6.4.1) сервис читает только на свежем инсталлере
   local ver
   [ -f "$MANAGE_SCRIPT" ] || return 0
   # Без конвейера с head: под pipefail SIGPIPE в $() оборвал бы установку;
@@ -1113,8 +1142,8 @@ warn_if_installer_old() { # архив бэкапа читает сервис �
   ver="$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)"$/\1/p' "$MANAGE_SCRIPT")" || return 0
   ver="${ver%%$'\n'*}"
   [ -n "$ver" ] || return 0
-  version_lt "$ver" "6.3.13" || return 0
-  warn warn_installer_old "$ver"
+  version_lt "$ver" "6.3.13" && warn warn_installer_old "$ver"
+  version_lt "$ver" "6.4.1" && warn warn_installer_clients_old "$ver"
   return 0
 }
 

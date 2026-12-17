@@ -138,6 +138,21 @@ sed -i 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="6.3.13"/' /root/awg/manage_amneziaw
 new_out="$(bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd 2>&1)" \
   || { printf '%s\n' "$new_out"; fail "install with the v6.3.13 stub failed"; }
 grep -q 'older than v6.3.13' <<<"$new_out" && fail "warning shown for installer v6.3.13"
+# v6.3.13–v6.4.0: архив читается, а файлы новых клиентов — нет (до v6.4.1, #437)
+grep -q 'older than v6.4.1' <<<"$new_out" || fail "no warning for installer older than v6.4.1 in hardened mode"
+sed -i 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="6.4.1"/' /root/awg/manage_amneziawg.sh
+cur_out="$(bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd 2>&1)" \
+  || { printf '%s\n' "$cur_out"; fail "install with the v6.4.1 stub failed"; }
+grep -q 'older than v6' <<<"$cur_out" && fail "installer warning shown for v6.4.1"
+
+# --- сценарий 2j: файлы клиентов в подпапке clients/ (инсталлер v6.6.0,
+# --clients-subdir) — повторная установка открывает их сервису ---
+mkdir -p /root/awg/clients; chmod 700 /root/awg/clients
+printf 'key' > /root/awg/clients/bob.conf; chmod 600 /root/awg/clients/bob.conf
+bash /repo/install.sh install --yes --binary-file /tmp/fakebin --no-systemd
+su -s /bin/sh awgram -c 'cat /root/awg/clients/bob.conf' >/dev/null 2>&1 \
+  || fail "2j: client file in clients/ must be readable by awgram after reinstall"
+rm -rf /root/awg/clients
 
 # --- сценарий 2i: установщик инсталлера погасил ACL (chmod 700 каталога клиентов,
 # chmod 600 файлов) — запись остаётся в getfacl, но не действует; повторная
@@ -322,6 +337,21 @@ version_lt 6.3.13 6.3.13 && fail "version_lt: равные версии — не
 version_lt 6.4.0 6.3.13 && fail "version_lt: 6.4.0 не меньше 6.3.13"
 version_lt 6.9.0 6.10.0 || fail "version_lt: 6.9.0 < 6.10.0 (числом в среднем компоненте)"
 version_lt "" 6.3.13 && fail "version_lt: пустая версия — не «меньше»"
+# default_manage_script: указатель рабочей папки инсталлера v6.8.0 (--conf-dir)
+mkdir -p /opt/awgtest
+dms() { AWG_DIR_POINTER="$1" bash -c 'source /tmp/install-funcs.sh; default_manage_script'; }
+[ "$(dms /nonexistent)" = "/root/awg/manage_amneziawg.sh" ] || fail "dms: no pointer -> /root/awg"
+printf '/opt/awgtest\n' > /tmp/ptr; chmod 644 /tmp/ptr
+[ "$(dms /tmp/ptr)" = "/opt/awgtest/manage_amneziawg.sh" ] || fail "dms: valid pointer"
+chmod 666 /tmp/ptr
+[ "$(dms /tmp/ptr)" = "/root/awg/manage_amneziawg.sh" ] || fail "dms: world-writable pointer must be ignored"
+chmod 644 /tmp/ptr; chown nobody /tmp/ptr
+[ "$(dms /tmp/ptr)" = "/root/awg/manage_amneziawg.sh" ] || fail "dms: pointer not owned by root must be ignored"
+chown root /tmp/ptr; printf '/opt/awgtest\n/x\n' > /tmp/ptr
+[ "$(dms /tmp/ptr)" = "/root/awg/manage_amneziawg.sh" ] || fail "dms: two-line pointer must be ignored"
+printf '/opt/nonexistent\n' > /tmp/ptr
+[ "$(dms /tmp/ptr)" = "/root/awg/manage_amneziawg.sh" ] || fail "dms: missing directory must be ignored"
+rm -rf /tmp/ptr /opt/awgtest
 # warn_no_cdir: совет один и в одной строке — повторить установку в hardened-режиме
 cdir_out="$(bash -c 'source /tmp/install-funcs.sh; UI_LANG=en; warn warn_no_cdir /nonexistent' 2>&1)"
 [ "$(grep -c 'sudo awgram-setup install --mode hardened' <<<"$cdir_out")" = "1" ] \
