@@ -3,6 +3,104 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning — [SemVer](https://semver.org/).
 
+## [0.13.7] — 2026-12-18
+
+### 🇷🇺 Русский
+
+#### 🐛 Исправлено
+
+- **Файлы клиентов на сервере с `--clients-subdir`** (инсталлер v6.6.0). Инсталлер
+  с этим флагом кладёт `.conf`, `.png` и `.vpnuri` в `clients_dir/clients`, а
+  бот искал их только в `clients_dir`: кнопки конфига, QR и ссылки отвечали
+  «файлы клиента не найдены», экран маршрутов не видел текущих AllowedIPs.
+  Теперь бот выбирает папку как `awg_client_dir` инсталлера: ту, где лежит
+  `.conf`, `clients/` раньше корня.
+- **`awgram-setup` находит manage-скрипт на сервере с `--conf-dir`**
+  (инсталлер v6.8.0, [bivlked/amneziawg-installer#268](https://github.com/bivlked/amneziawg-installer/issues/268)).
+  Путь по умолчанию (вопрос установщика и `--yes` без `--script-path`)
+  берётся из `/etc/amneziawg-installer.dir` с теми же проверками, что у
+  самого manage; без указателя — прежний `/root/awg/manage_amneziawg.sh`.
+- **Зависимости**: serde_json 1.0.157 закрывает RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 и RUSTSEC-2026-0659; serde, serde_derive и
+  pin-project-lite обновлены с отозванных версий. Аудит `cargo-deny` снова
+  проходит.
+
+#### ✨ Добавлено
+
+- **Карточка проверки называет клиентов, чьи файлы лежат в двух папках**
+  (`clients.in_both_folders` в `check --json`, инсталлер v6.6.0): для них
+  `regen`, правка и бэкап инсталлера отказывают, пока не останется одна
+  копия, а бот показывал только общую ошибку операции.
+- **В hardened-режиме `awgram-setup` предупреждает об инсталлере старше
+  v6.4.1**: до него бот не читает файлы клиентов, созданных или
+  перевыпущенных после настройки ACL
+  ([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+
+#### 🔧 Изменено
+
+- **Совместимость с инсталлером**: поддерживаемая версия —
+  [v6.8.0](https://github.com/bivlked/amneziawg-installer/releases/tag/v6.8.0) (сверен `--json`-контракт обоих скриптов
+  для v6.4.1–v6.8.0: конверты используемых команд те же; аддитивные поля в
+  `check --json` и `list --json`; команда `rename`, которую бот не вызывает;
+  `remove` при неполученной блокировке — `status:"removed"` с кодом 1;
+  подробности в [docs/compat.md](docs/compat.md)); минимальная — по-прежнему
+  v5.21.0.
+- **Документация hardened-режима** ([docs/operations.md](docs/operations.md)):
+  с инсталлера v6.4.1 бот читает файлы новых клиентов без ручного `setfacl`
+  — ограничение из v0.13.6 снято; права заново нужны после переустановки
+  AmneziaWG с `--uninstall`, а на инсталлере старше v6.4.1 — и после
+  `manage restore`.
+- rusqlite 0.44.0, tokio 1.54.2, chrono 0.4.46, sha2 0.11.3.
+
+### 🇬🇧 English
+
+#### 🐛 Fixed
+
+- **Client files on a server with `--clients-subdir`** (installer v6.6.0).
+  With this flag the installer puts `.conf`, `.png` and `.vpnuri` into
+  `clients_dir/clients`, while the bot looked only in `clients_dir`: the
+  config, QR and link buttons answered "client files not found" and the
+  routes screen did not see the current AllowedIPs. Now the bot picks the
+  folder like the installer's `awg_client_dir`: the one holding the
+  `.conf`, `clients/` before the top level.
+- **`awgram-setup` finds the manage script on a server with `--conf-dir`**
+  (installer v6.8.0, [bivlked/amneziawg-installer#268](https://github.com/bivlked/amneziawg-installer/issues/268)).
+  The default path (the setup prompt and `--yes` without `--script-path`) is
+  taken from `/etc/amneziawg-installer.dir` with the same checks manage
+  itself applies; without the pointer — the former
+  `/root/awg/manage_amneziawg.sh`.
+- **Dependencies**: serde_json 1.0.157 fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659; serde, serde_derive and
+  pin-project-lite are moved off yanked versions. The `cargo-deny` audit
+  passes again.
+
+#### ✨ Added
+
+- **The check card names the clients whose files are in both folders**
+  (`clients.in_both_folders` in `check --json`, installer v6.6.0): the
+  installer's `regen`, edits and backup refuse for them until only one copy
+  is left, and the bot used to show only a generic operation error.
+- **In hardened mode `awgram-setup` warns when the installer is older than
+  v6.4.1**: before it the bot cannot read the files of clients created or
+  regenerated after the ACL setup
+  ([bivlked/amneziawg-installer#437](https://github.com/bivlked/amneziawg-installer/issues/437)).
+
+#### 🔧 Changed
+
+- **Installer compatibility**: supported version is
+  [v6.8.0](https://github.com/bivlked/amneziawg-installer/releases/tag/v6.8.0) (the `--json` contract of both scripts is
+  verified for v6.4.1–v6.8.0: the envelopes of the commands in use are the
+  same; additive fields in `check --json` and `list --json`; the `rename`
+  command, which the bot does not call; `remove` without the lock —
+  `status:"removed"` with exit code 1; details in
+  [docs/compat.en.md](docs/compat.en.md)); the minimum is still v5.21.0.
+- **Hardened-mode documentation** ([docs/operations.en.md](docs/operations.en.md)):
+  since installer v6.4.1 the bot reads the files of new clients without a
+  manual `setfacl` — the v0.13.6 limitation is gone; the permissions have to
+  be set again after reinstalling AmneziaWG with `--uninstall`, and on an
+  installer older than v6.4.1 also after `manage restore`.
+- rusqlite 0.44.0, tokio 1.54.2, chrono 0.4.46, sha2 0.11.3.
+
 ## [0.13.6] — 2026-11-30
 
 ### 🇷🇺 Русский
@@ -1579,6 +1677,7 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
+[0.13.7]: https://github.com/ekuraev/awgram/compare/v0.13.6...v0.13.7
 [0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6
 [0.13.5]: https://github.com/ekuraev/awgram/compare/v0.13.4...v0.13.5
 [0.13.4]: https://github.com/ekuraev/awgram/compare/v0.13.3...v0.13.4
