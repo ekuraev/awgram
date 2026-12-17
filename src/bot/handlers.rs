@@ -40,6 +40,12 @@ pub enum Action {
     Recreate(String),
     Regen(String),
     RenameAsk(String),
+    // Срок существующего клиента (экран «⏳ Срок»).
+    ExpiryEdit(String),
+    ExpirySetDays(String, u32),
+    ExpiryExtendDays(String, u32),
+    ExpiryCustomAsk(String),
+    ExpiryClear(String),
     RegenAll,
     RegenAllRun(bool), // true = --reset-routes
     Expiry(String),    // "none" | "1d" | ... | "custom"
@@ -292,6 +298,20 @@ fn parse_callback(data: &str) -> Action {
                 Action::Regen(v.to_string())
             } else if let Some(v) = data.strip_prefix("ren:") {
                 Action::RenameAsk(v.to_string())
+            } else if let Some(v) = data.strip_prefix("xpe:") {
+                parse_expiry_days(v)
+                    .map(|(d, n)| Action::ExpiryExtendDays(n, d))
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("xps:") {
+                parse_expiry_days(v)
+                    .map(|(d, n)| Action::ExpirySetDays(n, d))
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("xpc:") {
+                Action::ExpiryCustomAsk(v.to_string())
+            } else if let Some(v) = data.strip_prefix("xpn:") {
+                Action::ExpiryClear(v.to_string())
+            } else if let Some(v) = data.strip_prefix("xp:") {
+                Action::ExpiryEdit(v.to_string())
             } else if let Some(v) = data.strip_prefix("exp:") {
                 Action::Expiry(v.to_string())
             } else if let Some(v) = data.strip_prefix("add:psk:") {
@@ -565,6 +585,129 @@ async fn edit_or_send(
 /// отдельное сообщение, которое потом надо удалять. Возвращает id сообщения,
 /// РЕАЛЬНО показывающего прогресс — исходного (обычный случай) или нового,
 /// если отредактировать не вышло. Дальше работают именно с ним.
+/// Экран правки срока: текущий срок (как на карточке клиента) и меню.
+async fn show_expiry_edit(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    vpn: &Vpn,
+    role: &Role,
+    lang: Lang,
+    name: &str,
+) {
+    match vpn.list_enriched().await {
+        Ok(clients) => match clients.iter().find(|c| c.name == name) {
+            Some(c) => {
+                let exp = vpn.expiry_for(c);
+                let current = crate::vpn::model::format_expiry(lang, now_epoch(), exp);
+                edit_or_send(
+                    bot,
+                    chat,
+                    msg_id,
+                    i18n::expiry_edit_screen(lang, name, &current),
+                    menu::expiry_edit_menu(lang, name, &exp),
+                )
+                .await;
+            }
+            None => {
+                edit_or_send(
+                    bot,
+                    chat,
+                    msg_id,
+                    i18n::not_found(lang),
+                    home_menu(role, lang),
+                )
+                .await;
+            }
+        },
+        Err(e) => {
+            edit_or_send(
+                bot,
+                chat,
+                msg_id,
+                i18n::error_text(lang, &e),
+                home_menu(role, lang),
+            )
+            .await;
+        }
+    }
+}
+
+/// Применяет `op` к сроку клиента и показывает карточку с итогом.
+/// `CronMissing` — успех с предупреждением: срок записан, но cron не
+/// установлен (клиент не отключится сам).
+#[allow(clippy::too_many_arguments)]
+async fn apply_client_expiry(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    vpn: &Vpn,
+    settings: &Store,
+    role: &Role,
+    lang: Lang,
+    uid: i64,
+    name: &str,
+    op: crate::vpn::ExpiryOp,
+) {
+    use crate::error::{Error, Refusal};
+    use crate::vpn::ExpiryOp;
+    let details = match &op {
+        ExpiryOp::Set(d) => format!("set {d}"),
+        ExpiryOp::Extend(d) => format!("extend {d}"),
+        ExpiryOp::Clear => "clear".to_string(),
+    };
+    let pid = progress(bot, chat, msg_id, i18n::expiry_updating(lang)).await;
+    let res = vpn.expiry(name, op).await;
+    let caps = vpn.caps().await;
+    let card = menu::client_card(lang, name, role.is_owner(), &caps);
+    let (out, warn) = match res {
+        Ok(out) => (Some(out), None),
+        Err(Error::Refused(Refusal::CronMissing)) => (
+            None,
+            Some(i18n::error_text(
+                lang,
+                &Error::Refused(Refusal::CronMissing),
+            )),
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "expiry провалился");
+            edit_or_send(bot, chat, pid, i18n::error_text(lang, &e), card).await;
+            return;
+        }
+    };
+    settings.log_event(
+        now_epoch(),
+        EventKind::Expiry,
+        Some(name),
+        Some(uid),
+        Some(&details),
+    );
+    // Новый срок — из list (как на карточке); запасной путь — ответ команды.
+    let from_list = match vpn.list_enriched().await {
+        Ok(cs) => cs
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| vpn.expiry_for(c)),
+        Err(_) => None,
+    };
+    let exp = from_list.or_else(|| {
+        out.as_ref()
+            .map(|o| match (o.expires_at, &o.expires_at_error) {
+                (_, Some(_)) => crate::vpn::model::Expiry::Unreadable,
+                (Some(ts), None) => crate::vpn::model::Expiry::At(ts),
+                (None, None) => crate::vpn::model::Expiry::Never,
+            })
+    });
+    let current = exp
+        .map(|e| crate::vpn::model::format_expiry(lang, now_epoch(), e))
+        .unwrap_or_else(|| "—".to_string());
+    let mut text = i18n::expiry_updated(lang, name, &current);
+    if let Some(w) = warn {
+        text = format!("{text}\n\n{w}");
+    }
+    edit_or_send(bot, chat, pid, text, card).await;
+}
+
 async fn progress(bot: &Bot, chat: ChatId, msg_id: MessageId, text: String) -> MessageId {
     let edit = bot
         .edit_message_text(chat, msg_id, text.clone())
@@ -758,6 +901,22 @@ fn may_rename(role: &Role, settings: &Store, name: &str) -> bool {
     client_in_scope(role, settings, name)
 }
 
+/// `{дни}:{имя}` из `xpe:`/`xps:`. Дни — только из пресетов экрана срока:
+/// произвольное число из подделанного callback не доходит до инсталлера.
+fn parse_expiry_days(v: &str) -> Option<(u32, String)> {
+    let (d, name) = v.split_once(':')?;
+    let d: u32 = d.parse().ok()?;
+    menu::EXPIRY_PRESET_DAYS
+        .contains(&d)
+        .then(|| (d, name.to_string()))
+}
+
+/// Можно ли роли менять срок клиента: тот же скоуп, что у остальных действий
+/// над клиентом (владельцу — любой, групповому админу — своей группы).
+fn may_edit_expiry(role: &Role, settings: &Store, name: &str) -> bool {
+    client_in_scope(role, settings, name)
+}
+
 /// Единая точка авторизации callback-Action. Исчерпывающий match БЕЗ
 /// wildcard — новый вариант Action не скомпилируется, пока автор явно не
 /// отнесёт его к классу доступа (раньше guard'ы были размазаны по веткам
@@ -786,6 +945,13 @@ fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
         // Переименование — тоже по скоупу; та же проверка повторяется в
         // текстовом шаге перед применением.
         RenameAsk(name) => may_rename(role, settings, name),
+        // Срок — по скоупу клиента, как и переименование; та же проверка
+        // повторяется в текстовом шаге своего срока.
+        ExpiryEdit(name)
+        | ExpirySetDays(name, _)
+        | ExpiryExtendDays(name, _)
+        | ExpiryCustomAsk(name)
+        | ExpiryClear(name) => may_edit_expiry(role, settings, name),
         // Всё остальное — только владелец.
         RegenAll
         | RegenAllRun(_)
@@ -1541,6 +1707,55 @@ async fn message_handler(
                 }
             }
             dialogue.exit().await?;
+        }
+        State::AwaitingClientExpiry { name, prompt } => {
+            // Права — заново: клиента могли перенести в чужую группу.
+            if !may_edit_expiry(&role, &settings, &name) {
+                edit_or_send(
+                    &bot,
+                    msg.chat.id,
+                    prompt,
+                    i18n::access_denied(lang),
+                    home_menu(&role, lang),
+                )
+                .await;
+                dialogue.exit().await?;
+                return Ok(());
+            }
+            let raw = msg.text().unwrap_or_default().to_string();
+            match crate::vpn::validate::validate_expiry(&raw) {
+                Ok(exp) => {
+                    apply_client_expiry(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        &vpn,
+                        &settings,
+                        &role,
+                        lang,
+                        uid,
+                        &name,
+                        crate::vpn::ExpiryOp::Set(exp),
+                    )
+                    .await;
+                    dialogue.exit().await?;
+                }
+                // Неверный формат — остаёмся в диалоге, подсказка как при создании.
+                Err(_) => {
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        format!(
+                            "{}\n\n{}",
+                            i18n::bad_expiry(lang),
+                            i18n::ask_custom_expiry(lang)
+                        ),
+                        menu::cancel_menu(lang),
+                    )
+                    .await;
+                }
+            }
         }
         State::AwaitingRoutesCustom { ctx, prompt } => {
             // Ручной ввод CIDR: значение применяется сразу — и при создании
@@ -3747,6 +3962,46 @@ async fn callback_handler(
                 })
                 .await?;
         }
+        Action::ExpiryEdit(name) => {
+            show_expiry_edit(&bot, chat, msg_id, &vpn, &role, lang, &name).await;
+        }
+        Action::ExpirySetDays(name, d) => {
+            let op = crate::vpn::ExpiryOp::Set(format!("{d}d"));
+            apply_client_expiry(
+                &bot, chat, msg_id, &vpn, &settings, &role, lang, uid, &name, op,
+            )
+            .await;
+        }
+        Action::ExpiryExtendDays(name, d) => {
+            let op = crate::vpn::ExpiryOp::Extend(format!("{d}d"));
+            apply_client_expiry(
+                &bot, chat, msg_id, &vpn, &settings, &role, lang, uid, &name, op,
+            )
+            .await;
+        }
+        Action::ExpiryClear(name) => {
+            let op = crate::vpn::ExpiryOp::Clear;
+            apply_client_expiry(
+                &bot, chat, msg_id, &vpn, &settings, &role, lang, uid, &name, op,
+            )
+            .await;
+        }
+        Action::ExpiryCustomAsk(name) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_custom_expiry(lang),
+                menu::cancel_menu(lang),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingClientExpiry {
+                    name,
+                    prompt: msg_id,
+                })
+                .await?;
+        }
         Action::ModifyParam(name, param) => {
             // AllowedIPs — не текстовый ввод, а тот же экран пресетов, что и
             // при создании: тумблеры предзаполняются текущим значением клиента.
@@ -5094,6 +5349,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_callback_client_expiry() {
+        assert_eq!(
+            parse_callback("xp:alice"),
+            Action::ExpiryEdit("alice".into())
+        );
+        assert_eq!(
+            parse_callback("xpe:30:alice"),
+            Action::ExpiryExtendDays("alice".into(), 30)
+        );
+        assert_eq!(
+            parse_callback("xps:180:alice"),
+            Action::ExpirySetDays("alice".into(), 180)
+        );
+        assert_eq!(
+            parse_callback("xpc:alice"),
+            Action::ExpiryCustomAsk("alice".into())
+        );
+        assert_eq!(
+            parse_callback("xpn:alice"),
+            Action::ExpiryClear("alice".into())
+        );
+        // Дни вне пресетов {7, 30, 90, 180} и мусор — Unknown.
+        for bad in [
+            "xpe:31:alice",
+            "xps:0:alice",
+            "xps:x:alice",
+            "xpe:30",
+            "xps:1:a",
+        ] {
+            assert_eq!(parse_callback(bad), Action::Unknown, "{bad}");
+        }
+    }
+
+    #[test]
     fn parse_callback_regen_all_variants() {
         assert_eq!(parse_callback("regen_all"), Action::RegenAll);
         assert_eq!(parse_callback("regen_all_go"), Action::RegenAllRun(false));
@@ -5357,9 +5646,12 @@ mod tests {
                 true,
                 &crate::vpn::InstallerCaps {
                     rename: true,
+                    expiry: true,
                     ..Default::default()
                 },
             ),
+            menu::expiry_edit_menu(Lang::Ru, "alice", &crate::vpn::model::Expiry::At(1)),
+            menu::expiry_edit_menu(Lang::Ru, "alice", &crate::vpn::model::Expiry::Never),
             menu::confirm_delete(Lang::Ru, "bob"),
             menu::confirm_recreate(Lang::Ru, "alice"),
             menu::clients_list(
@@ -5464,6 +5756,11 @@ mod tests {
             Recreate("s".into()),
             Regen("s".into()),
             RenameAsk("s".into()),
+            ExpiryEdit("s".into()),
+            ExpirySetDays("s".into(), 30),
+            ExpiryExtendDays("s".into(), 30),
+            ExpiryCustomAsk("s".into()),
+            ExpiryClear("s".into()),
             RegenAll,
             RegenAllRun(false),
             Expiry("none".into()),
@@ -5560,6 +5857,11 @@ mod tests {
                 Recreate(_) => {}
                 Regen(_) => {}
                 RenameAsk(_) => {}
+                ExpiryEdit(_) => {}
+                ExpirySetDays(_, _) => {}
+                ExpiryExtendDays(_, _) => {}
+                ExpiryCustomAsk(_) => {}
+                ExpiryClear(_) => {}
                 RegenAll => {}
                 RegenAllRun(_) => {}
                 Expiry(_) => {}
@@ -5715,6 +6017,17 @@ mod tests {
             (Action::RenameAsk("mine".into()), true, true),
             (Action::RenameAsk("theirs".into()), true, false),
             (Action::RenameAsk("free".into()), true, false),
+            (Action::ExpiryEdit("mine".into()), true, true),
+            (Action::ExpiryEdit("theirs".into()), true, false),
+            (Action::ExpirySetDays("mine".into(), 30), true, true),
+            (Action::ExpirySetDays("theirs".into(), 30), true, false),
+            (Action::ExpiryExtendDays("mine".into(), 7), true, true),
+            (Action::ExpiryExtendDays("theirs".into(), 7), true, false),
+            (Action::ExpiryCustomAsk("mine".into()), true, true),
+            (Action::ExpiryCustomAsk("theirs".into()), true, false),
+            (Action::ExpiryClear("mine".into()), true, true),
+            (Action::ExpiryClear("theirs".into()), true, false),
+            (Action::ExpiryClear("free".into()), true, false),
             // Owner-only.
             (Action::RegenAll, true, false),
             (Action::RegenAllRun(false), true, false),

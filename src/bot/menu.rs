@@ -266,6 +266,9 @@ fn day_label(lang: Lang, days: u32) -> String {
     }
 }
 
+/// Допустимые пресеты дней для правки срока (`xpe:`/`xps:`).
+pub const EXPIRY_PRESET_DAYS: [u32; 4] = [7, 30, 90, 180];
+
 pub fn expiry_menu(lang: Lang) -> InlineKeyboardMarkup {
     let none_txt = match lang {
         Lang::Ru => "Без срока",
@@ -292,6 +295,45 @@ pub fn expiry_menu(lang: Lang) -> InlineKeyboardMarkup {
             cb(custom_txt, "exp:custom"),
         ],
     ])
+}
+
+/// Экран правки срока существующего клиента. «Продлить» (`xpe:`) имеет смысл
+/// только при заданном сроке; «Без срока» (`xpn:`) — когда есть что снимать
+/// (срок или нечитаемая метка). Пресеты дней — `EXPIRY_PRESET_DAYS`.
+pub fn expiry_edit_menu(lang: Lang, name: &str, current: &Expiry) -> InlineKeyboardMarkup {
+    let mut rows = Vec::new();
+    if matches!(current, Expiry::At(_)) {
+        rows.push(
+            EXPIRY_PRESET_DAYS
+                .iter()
+                .map(|d| {
+                    cb(
+                        &i18n::btn_expiry_extend(lang, &day_label(lang, *d)),
+                        &format!("xpe:{d}:{name}"),
+                    )
+                })
+                .collect(),
+        );
+    }
+    rows.push(
+        EXPIRY_PRESET_DAYS
+            .iter()
+            .map(|d| cb(&day_label(lang, *d), &format!("xps:{d}:{name}")))
+            .collect(),
+    );
+    let custom_txt = match lang {
+        Lang::Ru => "✏️ Свой",
+        Lang::En => "✏️ Custom",
+    };
+    rows.push(vec![cb(custom_txt, &format!("xpc:{name}"))]);
+    if !matches!(current, Expiry::Never) {
+        rows.push(vec![cb(
+            &i18n::btn_expiry_clear(lang),
+            &format!("xpn:{name}"),
+        )]);
+    }
+    rows.push(vec![cb(&i18n::btn_back(lang), &format!("client:{name}"))]);
+    InlineKeyboardMarkup::new(rows)
 }
 
 /// Экран выбора количества для массовой генерации: пресеты 1/3/5/10 (cap=10 —
@@ -631,6 +673,10 @@ pub fn client_card(
     // иначе карточку он не увидел бы), только если инсталлер знает `rename`.
     if caps.rename {
         util_row.push(cb(&i18n::btn_rename(lang), &format!("ren:{name}")));
+    }
+    // «Срок» — тем же ролям, только если инсталлер знает `expiry`.
+    if caps.expiry {
+        util_row.push(cb(&i18n::btn_expiry_edit(lang), &format!("xp:{name}")));
     }
     rows.push(util_row);
     if is_owner {
@@ -1615,6 +1661,40 @@ mod tests {
             .find(|r| row_has(r, "history:alice"))
             .expect("строка «Истории»");
         assert!(row_has(row, "ren:alice"));
+    }
+
+    #[test]
+    fn client_card_shows_expiry_when_supported() {
+        let caps = crate::vpn::InstallerCaps {
+            expiry: true,
+            ..Default::default()
+        };
+        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &caps));
+        assert!(owner.contains(&"xp:alice".to_string()));
+        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &caps));
+        assert!(ga.contains(&"xp:alice".to_string()));
+        let old = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        assert!(!old.contains(&"xp:alice".to_string()));
+    }
+
+    #[test]
+    fn expiry_edit_menu_extend_only_with_expiry() {
+        let never = all_callback_data(&expiry_edit_menu(Lang::Ru, "alice", &Expiry::Never));
+        assert!(!never.iter().any(|d| d.starts_with("xpe:")));
+        assert!(!never.contains(&"xpn:alice".to_string()));
+        assert!(never.contains(&"xps:30:alice".to_string()));
+        assert!(never.contains(&"xpc:alice".to_string()));
+        assert!(never.contains(&"client:alice".to_string()));
+        let at = all_callback_data(&expiry_edit_menu(Lang::Ru, "alice", &Expiry::At(10)));
+        for d in [7, 30, 90, 180] {
+            assert!(at.contains(&format!("xpe:{d}:alice")));
+            assert!(at.contains(&format!("xps:{d}:alice")));
+        }
+        assert!(at.contains(&"xpn:alice".to_string()));
+        // Нечитаемая метка: продлевать нечего, но снять можно.
+        let bad = all_callback_data(&expiry_edit_menu(Lang::Ru, "alice", &Expiry::Unreadable));
+        assert!(!bad.iter().any(|d| d.starts_with("xpe:")));
+        assert!(bad.contains(&"xpn:alice".to_string()));
     }
 
     #[test]

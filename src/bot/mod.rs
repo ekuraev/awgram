@@ -96,6 +96,11 @@ pub enum State {
         old: String,
         prompt: MessageId,
     },
+    /// Свой срок для существующего клиента (кнопка «✏️ Свой» экрана срока).
+    AwaitingClientExpiry {
+        name: String,
+        prompt: MessageId,
+    },
     // --- массовая генерация (отдельные state, не перегружают одиночные) ---
     AwaitingBulkPrefix {
         prompt: MessageId,
