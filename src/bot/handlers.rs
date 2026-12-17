@@ -39,6 +39,7 @@ pub enum Action {
     ConfirmDelete(String),
     Recreate(String),
     Regen(String),
+    RenameAsk(String),
     RegenAll,
     RegenAllRun(bool), // true = --reset-routes
     Expiry(String),    // "none" | "1d" | ... | "custom"
@@ -289,6 +290,8 @@ fn parse_callback(data: &str) -> Action {
                 Action::Recreate(v.to_string())
             } else if let Some(v) = data.strip_prefix("regen:") {
                 Action::Regen(v.to_string())
+            } else if let Some(v) = data.strip_prefix("ren:") {
+                Action::RenameAsk(v.to_string())
             } else if let Some(v) = data.strip_prefix("exp:") {
                 Action::Expiry(v.to_string())
             } else if let Some(v) = data.strip_prefix("add:psk:") {
@@ -747,6 +750,14 @@ fn client_in_scope(role: &Role, settings: &Store, name: &str) -> bool {
     role.can_see_client(settings.client_group(name))
 }
 
+/// Можно ли роли переименовать клиента: владельцу — любого, групповому
+/// админу — клиента своей группы (решение владельца). Проверяется дважды:
+/// на кнопке (authorize) и перед применением в текстовом шаге — за время
+/// диалога клиента могли перенести в чужую группу.
+fn may_rename(role: &Role, settings: &Store, name: &str) -> bool {
+    client_in_scope(role, settings, name)
+}
+
 /// Единая точка авторизации callback-Action. Исчерпывающий match БЕЗ
 /// wildcard — новый вариант Action не скомпилируется, пока автор явно не
 /// отнесёт его к классу доступа (раньше guard'ы были размазаны по веткам
@@ -772,6 +783,9 @@ fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
         | SendAll(name) | AskDelete(name) | ConfirmDelete(name) | Recreate(name) | Regen(name) => {
             client_in_scope(role, settings, name)
         }
+        // Переименование — тоже по скоупу; та же проверка повторяется в
+        // текстовом шаге перед применением.
+        RenameAsk(name) => may_rename(role, settings, name),
         // Всё остальное — только владелец.
         RegenAll
         | RegenAllRun(_)
@@ -1372,7 +1386,9 @@ async fn message_handler(
             match crate::vpn::validate::parse_modify_value(param, &raw) {
                 Ok(value) => {
                     let pid = progress(&bot, msg.chat.id, prompt, i18n::creating(lang)).await;
-                    match vpn.modify(&name, param, &value).await {
+                    let res = vpn.modify(&name, param, &value).await;
+                    let caps = vpn.caps().await;
+                    match res {
                         Ok(out) => {
                             settings.log_event(
                                 now_epoch(),
@@ -1386,7 +1402,7 @@ async fn message_handler(
                                 msg.chat.id,
                                 pid,
                                 i18n::modify_done(lang, param, &out.value),
-                                menu::client_card(lang, &name, role.is_owner()),
+                                menu::client_card(lang, &name, role.is_owner(), &caps),
                             )
                             .await;
                         }
@@ -1397,7 +1413,7 @@ async fn message_handler(
                                 msg.chat.id,
                                 pid,
                                 i18n::error_text(lang, &e),
-                                menu::client_card(lang, &name, role.is_owner()),
+                                menu::client_card(lang, &name, role.is_owner(), &caps),
                             )
                             .await;
                         }
@@ -1416,6 +1432,115 @@ async fn message_handler(
                     .await;
                 }
             }
+        }
+        State::AwaitingRenameName { old, prompt } => {
+            // Права — заново: за время диалога клиента могли перенести в
+            // чужую группу, а админа — снять с группы.
+            if !may_rename(&role, &settings, &old) {
+                edit_or_send(
+                    &bot,
+                    msg.chat.id,
+                    prompt,
+                    i18n::access_denied(lang),
+                    home_menu(&role, lang),
+                )
+                .await;
+                dialogue.exit().await?;
+                return Ok(());
+            }
+            // Имя — ровно как при создании (решение владельца): со слагом
+            // к введённому добавляется новый случайный префикс.
+            let slug_on = settings.name_slug();
+            let slug = slug_on.then(crate::vpn::validate::gen_slug);
+            let raw = msg.text().unwrap_or_default().to_string();
+            // Невалидное, прежнее или занятое имя — остаёмся в диалоге:
+            // предупреждение и вопрос заново в том же сообщении.
+            let retry =
+                |warn: String| format!("{warn}\n\n{}", i18n::ask_rename(lang, &old, slug_on));
+            let new = match crate::vpn::validate::normalize_name(&raw, slug.as_deref()) {
+                Ok(new) => new,
+                Err(_) => {
+                    let text = retry(i18n::bad_name(lang, slug_on));
+                    edit_or_send(&bot, msg.chat.id, prompt, text, menu::cancel_menu(lang)).await;
+                    return Ok(());
+                }
+            };
+            if new == old {
+                let text = retry(i18n::rename_unchanged(lang));
+                edit_or_send(&bot, msg.chat.id, prompt, text, menu::cancel_menu(lang)).await;
+                return Ok(());
+            }
+            match vpn.exists(&new).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    let taken = crate::error::Error::Refused(crate::error::Refusal::NameTaken);
+                    let text = retry(i18n::error_text(lang, &taken));
+                    edit_or_send(&bot, msg.chat.id, prompt, text, menu::cancel_menu(lang)).await;
+                    return Ok(());
+                }
+                // list --json упал — не блокируем: занятое имя отвергнет сам
+                // инсталлер (NameTaken).
+                Err(e) => {
+                    tracing::warn!(error = %e, "exists check failed, rename proceeds without duplicate guard");
+                }
+            }
+            let pid = progress(&bot, msg.chat.id, prompt, i18n::renaming(lang)).await;
+            // Блокировка реестра — на всё «rename на сервере → rename в базе»:
+            // иначе сборщик, прочитавший stats до переименования, воскресит
+            // старое имя. Сообщения в Telegram — уже после её снятия.
+            let outcome = {
+                let _roster = vpn.roster_lock().lock().await;
+                match vpn.rename(&old, &new).await {
+                    Ok(_) => Ok(settings.rename_client(&old, &new, now_epoch(), uid)),
+                    Err(e) => Err(e),
+                }
+            };
+            let caps = vpn.caps().await;
+            match outcome {
+                Ok(db) => {
+                    let mut notes: Vec<String> = Vec::new();
+                    if let Err(e) = db {
+                        // На сервере клиент уже переименован — не откатываем,
+                        // только предупреждаем, что история могла остаться.
+                        tracing::error!(
+                            error = %e,
+                            old = old.as_str(),
+                            new = new.as_str(),
+                            "переименование не записано в базу бота"
+                        );
+                        notes.push(i18n::rename_history_not_moved(lang));
+                    }
+                    if new.chars().count() > crate::vpn::validate::ANDROID_NAME_MAX {
+                        notes.push(i18n::android_name_warning(lang, &new));
+                    }
+                    let done = i18n::renamed(lang, &old, &new);
+                    let text = if notes.is_empty() {
+                        done
+                    } else {
+                        format!("{done}\n\n{}", notes.join("\n"))
+                    };
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        pid,
+                        text,
+                        menu::client_card(lang, &new, role.is_owner(), &caps),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "rename провалился");
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        pid,
+                        i18n::error_text(lang, &e),
+                        menu::client_card(lang, &old, role.is_owner(), &caps),
+                    )
+                    .await;
+                }
+            }
+            dialogue.exit().await?;
         }
         State::AwaitingRoutesCustom { ctx, prompt } => {
             // Ручной ввод CIDR: значение применяется сразу — и при создании
@@ -2165,6 +2290,9 @@ async fn finish_add(
             if let Some(applied) = applied_routes.as_deref() {
                 notes.push(i18n::routes_applied_line(lang, applied));
             }
+            if name.chars().count() > crate::vpn::validate::ANDROID_NAME_MAX {
+                notes.push(i18n::android_name_warning(lang, name));
+            }
             // Фильтр выдачи по тумблерам настроек (deliver_conf/qr/link): после
             // создания шлём только включённые артефакты. Ручная повторная выдача
             // через карточку клиента (SendConf/SendQr/SendLink/SendAll) фильтр
@@ -2339,7 +2467,8 @@ async fn apply_routes(
                 dialogue.exit().await?;
                 return Ok(());
             }
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             let Some(value) = value else {
                 // Пропуск шага существует только при создании — у существующего
                 // клиента нечего «оставить как на сервере». Сюда попадает лишь
@@ -2519,6 +2648,16 @@ async fn finish_bulk(
             {
                 // Одно значение на всю пачку — как и сам флаг --allowed-ips.
                 notes.push(i18n::routes_applied_line(lang, applied));
+            }
+            // Длинные имена — одной строкой со списком, а не по строке на имя.
+            let long: Vec<&str> = res
+                .created
+                .iter()
+                .map(|c| c.name.as_str())
+                .filter(|n| n.chars().count() > crate::vpn::validate::ANDROID_NAME_MAX)
+                .collect();
+            if !long.is_empty() {
+                notes.push(i18n::android_name_warning(lang, &long.join(", ")));
             }
             if settings.deliver_conf() && !res.created.is_empty() {
                 let conf_paths: Vec<String> =
@@ -2901,6 +3040,7 @@ async fn callback_handler(
                     let now = now_epoch();
                     let expiry = vpn.expiry_for(c);
                     let traffic = settings.traffic_summary(Some(&name), now);
+                    let caps = vpn.caps().await;
                     let group_line = settings
                         .client_group(&name)
                         .and_then(|gid| settings.group(gid))
@@ -2915,7 +3055,7 @@ async fn callback_handler(
                             format_client_card(lang, c, now, expiry, &traffic),
                             group_line
                         ),
-                        menu::client_card(lang, &name, role.is_owner()),
+                        menu::client_card(lang, &name, role.is_owner(), &caps),
                     )
                     .await;
                 }
@@ -2956,7 +3096,8 @@ async fn callback_handler(
         Action::SendConf(name) => {
             // 📄 Конфиг — только .conf, без QR/ссылки (фильтр выдачи не применяется:
             // это ручная повторная выдача конкретного артефакта).
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             match vpn.existing_files(&name) {
                 Ok(res) => {
                     if let Err(e) = bot
@@ -2974,7 +3115,8 @@ async fn callback_handler(
         }
         Action::SendQr(name) => {
             // 🖼 QR — опционален (qrencode может отсутствовать на сервере).
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             match vpn.existing_files(&name) {
                 Ok(res) if std::path::Path::new(&res.qr_path).exists() => {
                     if let Err(e) = bot.send_photo(chat, InputFile::file(&res.qr_path)).await {
@@ -2992,7 +3134,8 @@ async fn callback_handler(
         }
         Action::SendLink(name) => {
             // 🔗 Ссылка vpn:// — опциональна (qrencode генерирует её заодно с QR).
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             match vpn.existing_files(&name) {
                 Ok(res) if !res.uri.is_empty() => {
                     // Ссылку кладём в само сообщение-карточку: её копируют
@@ -3010,7 +3153,8 @@ async fn callback_handler(
         Action::SendAll(name) => {
             // 📦 Всё — безусловная выдача conf+QR+ссылка (фильтр настроек игнорируется:
             // пользователь явно запросил всё через карточку клиента).
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             match vpn.existing_files(&name) {
                 Ok(res) => {
                     if let Err(e) = render::send_client_files(&bot, chat, lang, &res).await {
@@ -3583,6 +3727,22 @@ async fn callback_handler(
             dialogue
                 .update(State::AwaitingModifyParam {
                     name,
+                    prompt: msg_id,
+                })
+                .await?;
+        }
+        Action::RenameAsk(name) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_rename(lang, &name, settings.name_slug()),
+                menu::cancel_menu(lang),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingRenameName {
+                    old: name,
                     prompt: msg_id,
                 })
                 .await?;
@@ -4453,7 +4613,8 @@ async fn callback_handler(
             // этой проверки assign_client_group молча пишет висячий
             // group_id (FK не включены), а client_moved соврал бы, что
             // клиент отвязан от группы.
-            let card = menu::client_card(lang, &name, role.is_owner());
+            let caps = vpn.caps().await;
+            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
             let gname = if let Some(id) = target {
                 let Some(g) = settings.group(id) else {
                     edit_or_send(&bot, chat, msg_id, i18n::not_found(lang), card).await;
@@ -4902,6 +5063,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_callback_rename() {
+        assert_eq!(
+            parse_callback("ren:alice"),
+            Action::RenameAsk("alice".into())
+        );
+        // regen: не перехватывается ren: и наоборот.
+        assert_eq!(parse_callback("regen:alice"), Action::Regen("alice".into()));
+    }
+
+    /// Текстовый шаг переименования повторяет проверку прав: роль могла
+    /// смениться, а клиента — перенести в чужую группу за время диалога.
+    #[test]
+    fn rename_flow_text_step_rejects_foreign_client() {
+        let store = Store::open_in_memory();
+        let mine = store.create_group("a", 0).unwrap();
+        let foreign = store.create_group("b", 0).unwrap();
+        store.add_group_admin(mine, 42, 1, 0);
+        store.assign_client_group("mine", Some(mine), 10);
+        store.assign_client_group("theirs", Some(foreign), 10);
+        let ga = Role::GroupAdmin(vec![mine]);
+        assert!(may_rename(&ga, &store, "mine"));
+        assert!(!may_rename(&ga, &store, "theirs"));
+        assert!(!may_rename(&ga, &store, "free"));
+        assert!(may_rename(&Role::Owner, &store, "theirs"));
+        assert!(!may_rename(&Role::Denied, &store, "mine"));
+        // Перенос в чужую группу посреди диалога — доступ пропадает.
+        store.assign_client_group("mine", Some(foreign), 20);
+        assert!(!may_rename(&ga, &store, "mine"));
+    }
+
+    #[test]
     fn parse_callback_regen_all_variants() {
         assert_eq!(parse_callback("regen_all"), Action::RegenAll);
         assert_eq!(parse_callback("regen_all_go"), Action::RegenAllRun(false));
@@ -5159,7 +5351,15 @@ mod tests {
         let keyboards = vec![
             menu::main_menu(Lang::Ru),
             menu::expiry_menu(Lang::Ru),
-            menu::client_card(Lang::Ru, "alice", true),
+            menu::client_card(
+                Lang::Ru,
+                "alice",
+                true,
+                &crate::vpn::InstallerCaps {
+                    rename: true,
+                    ..Default::default()
+                },
+            ),
             menu::confirm_delete(Lang::Ru, "bob"),
             menu::confirm_recreate(Lang::Ru, "alice"),
             menu::clients_list(
@@ -5263,6 +5463,7 @@ mod tests {
             ConfirmDelete("s".into()),
             Recreate("s".into()),
             Regen("s".into()),
+            RenameAsk("s".into()),
             RegenAll,
             RegenAllRun(false),
             Expiry("none".into()),
@@ -5358,6 +5559,7 @@ mod tests {
                 ConfirmDelete(_) => {}
                 Recreate(_) => {}
                 Regen(_) => {}
+                RenameAsk(_) => {}
                 RegenAll => {}
                 RegenAllRun(_) => {}
                 Expiry(_) => {}
@@ -5510,6 +5712,9 @@ mod tests {
             (Action::Recreate("theirs".into()), true, false),
             (Action::Regen("mine".into()), true, true),
             (Action::Regen("theirs".into()), true, false),
+            (Action::RenameAsk("mine".into()), true, true),
+            (Action::RenameAsk("theirs".into()), true, false),
+            (Action::RenameAsk("free".into()), true, false),
             // Owner-only.
             (Action::RegenAll, true, false),
             (Action::RegenAllRun(false), true, false),

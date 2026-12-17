@@ -91,6 +91,11 @@ pub enum State {
         param: ModifyParam,
         prompt: MessageId,
     },
+    /// Новое имя для клиента `old` (кнопка «✏️ Переименовать»).
+    AwaitingRenameName {
+        old: String,
+        prompt: MessageId,
+    },
     // --- массовая генерация (отдельные state, не перегружают одиночные) ---
     AwaitingBulkPrefix {
         prompt: MessageId,
