@@ -50,6 +50,69 @@ pub struct Vpn {
     /// Дописывает ли инсталлер адрес «стока» IPv6 к списку с `2000::/3`
     /// (v5.36.2+). Кэш по тем же правилам, что и `add_allowed_ips`.
     v6_sink: AtomicU8,
+    /// Команды и операторы, которые умеет инсталлер, из той же справки.
+    /// Заполняется только успешным `--help`, сбой не кэшируется.
+    caps: tokio::sync::OnceCell<InstallerCaps>,
+    /// Общая блокировка реестра клиентов: изменяющие операции и сборщик
+    /// статистики не должны идти по скрипту одновременно.
+    roster: tokio::sync::Mutex<()>,
+}
+
+/// Возможности инсталлера, прочитанные из `--help`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InstallerCaps {
+    pub rename: bool,
+    pub expiry: bool,
+    pub block_ru: bool,
+    pub port: bool,
+    pub exit_ip: bool,
+    /// Операторы для `diagnose --carrier`.
+    pub carriers: Vec<String>,
+}
+
+/// Разбирает текст справки: команды по подстрокам, операторов — из списка
+/// после метки «Доступные:» / «Available:» с продолжением на следующих
+/// строках, пока они с отступа и не начинаются с `-`.
+pub fn parse_help_caps(help: &str) -> InstallerCaps {
+    let mut caps = InstallerCaps {
+        rename: help.contains("rename <"),
+        expiry: help.contains("expiry <"),
+        block_ru: help.contains("block-ru"),
+        port: help.contains("port <"),
+        exit_ip: help.contains("exit-ip <"),
+        carriers: Vec::new(),
+    };
+    let mut lines = help.lines();
+    for line in lines.by_ref() {
+        let rest = ["Доступные:", "Available:"]
+            .iter()
+            .find_map(|m| line.find(m).map(|i| &line[i + m.len()..]));
+        let Some(rest) = rest else { continue };
+        let is_word = |w: &str| {
+            w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        caps.carriers.extend(
+            rest.split_whitespace()
+                .filter(|w| is_word(w))
+                .map(String::from),
+        );
+        for next in lines.by_ref() {
+            let t = next.trim();
+            // Следующая строка («Exit code: 1», другая опция) — не продолжение
+            // списка: в нём только слова из `[a-z0-9_]`.
+            if !next.starts_with(char::is_whitespace)
+                || t.is_empty()
+                || t.starts_with('-')
+                || !t.split_whitespace().all(is_word)
+            {
+                break;
+            }
+            caps.carriers.extend(t.split_whitespace().map(String::from));
+        }
+        break;
+    }
+    caps
 }
 
 /// Первая версия инсталлера, которая сама дописывает адрес стока IPv6 в
@@ -97,6 +160,8 @@ impl Vpn {
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -237,6 +302,20 @@ impl Vpn {
             .is_ok()
     }
 
+    /// Возможности инсталлера из `--help`. Кэш заполняется только успешной
+    /// справкой; при сбое — `InstallerCaps::default()` без кэширования.
+    pub async fn caps(&self) -> InstallerCaps {
+        if self.caps.get().is_none() {
+            self.probe_help().await;
+        }
+        self.caps.get().cloned().unwrap_or_default()
+    }
+
+    /// Блокировка реестра клиентов, общая для сборщика и операций бота.
+    pub fn roster_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.roster
+    }
+
     /// Читает `--help` и раскладывает ответ по кэшам возможностей. Уже
     /// известный ответ не переписывает: `add_allowed_ips` мог быть сброшен в
     /// CAP_NO после отказа скрипта.
@@ -255,6 +334,7 @@ impl Vpn {
                 return;
             }
         };
+        let _ = self.caps.set(parse_help_caps(&out));
         let flag = out.contains("--allowed-ips");
         let no_psk = out.contains("--no-psk");
         let sink = parse_script_version(&out).is_some_and(|v| v >= V6_SINK_SINCE);
@@ -1092,6 +1172,8 @@ impl Vpn {
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -1119,8 +1201,75 @@ mod tests {
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         };
         (dir, vpn)
+    }
+
+    const CARRIERS: [&str; 7] = [
+        "beeline_msk",
+        "yota_msk",
+        "tele2_msk",
+        "tele2_krasnoyarsk",
+        "tattelecom",
+        "megafon_regions",
+        "tmobile_us",
+    ];
+
+    fn help_v680(lang_ru: bool) -> String {
+        let label = if lang_ru {
+            "Доступные:"
+        } else {
+            "Available:"
+        };
+        format!(
+            "Опции:\n  --yes                 Не спрашивать\n  --carrier=NAME        (diagnose)\n                        {label} beeline_msk yota_msk tele2_msk tele2_krasnoyarsk\n                                   tattelecom megafon_regions tmobile_us\n                        Exit code: 1\n  --yes                 Не спрашивать\nКоманды:\n  port <номер>                Сменить порт\n  exit-ip <IPv4|off>          Адрес\n  block-ru [on|off|update]    Закрыть\n  expiry <имя> [set|extend <срок>|clear]  Срок\n  rename <старое> <новое>     Переименовать\n"
+        )
+    }
+
+    #[test]
+    fn parse_help_caps_v680() {
+        for ru in [true, false] {
+            let c = parse_help_caps(&help_v680(ru));
+            assert!(c.rename && c.expiry && c.block_ru && c.port && c.exit_ip);
+            assert_eq!(c.carriers, CARRIERS);
+        }
+    }
+
+    #[test]
+    fn parse_help_caps_old() {
+        let c = parse_help_caps(
+            "AmneziaWG 2.0 (v5.21.0)\n  --yes  Не спрашивать\n  add <имя>  Добавить\n  modify <имя> <пар> <зн>\n",
+        );
+        assert_eq!(c, InstallerCaps::default());
+    }
+
+    #[test]
+    fn parse_help_caps_list_stops_before_next_option() {
+        let c = parse_help_caps("  Доступные: a_1 b2\n   c3\n  --yes  x\n");
+        assert_eq!(c.carriers, ["a_1", "b2", "c3"]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn caps_cached_only_on_success() {
+        let (d, vpn) = vpn_with_script("#!/bin/sh\n");
+        let flag = d.path().join("ok");
+        let count = d.path().join("count");
+        let body = format!(
+            "#!/bin/sh\necho x >> {count}\nif [ -f {flag} ]; then\n  echo '  rename <старое> <новое>'\nelse\n  exit 1\nfi\n",
+            count = count.display(),
+            flag = flag.display()
+        );
+        std::fs::write(&vpn.script, body).unwrap();
+        assert_eq!(vpn.caps().await, InstallerCaps::default());
+        std::fs::write(&flag, "").unwrap();
+        assert!(vpn.caps().await.rename);
+        let before = std::fs::read_to_string(&count).unwrap();
+        assert!(vpn.caps().await.rename);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), before);
+        assert_eq!(before.lines().count(), 2);
     }
 
     #[tokio::test]
@@ -1287,6 +1436,8 @@ echo '{{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn.add("alice", None, false).await.unwrap();
         assert_eq!(res.conf_path, "/tmp/zz/alice.conf");
@@ -1318,6 +1469,8 @@ echo '{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn.add("alice", None, false).await.unwrap();
         assert_eq!(res.uri, "");
@@ -2114,6 +2267,8 @@ echo '{{"command":"add","ok":true,"added":2,"failed":1,"applied":true,"results":
             add_allowed_ips: AtomicU8::new(CAP_UNKNOWN),
             add_no_psk: AtomicU8::new(CAP_UNKNOWN),
             v6_sink: AtomicU8::new(CAP_UNKNOWN),
+            caps: tokio::sync::OnceCell::new(),
+            roster: tokio::sync::Mutex::new(()),
         };
         let res = vpn
             .add_many(
