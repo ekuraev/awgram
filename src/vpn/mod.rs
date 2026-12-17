@@ -176,10 +176,10 @@ pub enum BlockRuOp {
 pub fn classify_refusal(error: &str) -> Option<crate::error::Refusal> {
     use crate::error::Refusal as R;
     let e = error.trim();
-    if e.ends_with("rollback incomplete") {
+    if e.contains("rollback incomplete") {
         return Some(R::RollbackIncomplete);
     }
-    if e.ends_with("rolled back") {
+    if e.contains("rolled back") {
         return Some(R::RolledBack);
     }
     const PREFIXES: [(&str, R); 18] = [
@@ -3025,6 +3025,14 @@ echo '{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[
                 "start with the new exit address failed, rollback incomplete",
                 R::RollbackIncomplete,
             ),
+            (
+                "rename failed, rollback incomplete: /root/awg/bob.conf /root/awg/keys/bob.private",
+                R::RollbackIncomplete,
+            ),
+            (
+                "rename failed, rolled back: /root/awg/bob.conf",
+                R::RolledBack,
+            ),
             ("exit address not on an interface", R::ExitNotOnInterface),
             ("exit address equals entry address", R::ExitEqualsEntry),
             ("exit address with IPv6 tunnel", R::ExitWithIpv6),
@@ -3208,7 +3216,11 @@ echo '{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[
     #[tokio::test]
     #[serial]
     async fn diagnose_carrier_rejects_unknown() {
-        let (d, vpn) = vpn_with_script(&argv_stub("DIAG"));
+        let stub = format!(
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/argv.log\"\ncase \"$1\" in --help) cat <<'EOF'\n{}\nEOF\n;; *) echo DIAG;; esac\n",
+            help_v680(true)
+        );
+        let (d, vpn) = vpn_with_script(&stub);
         let err = vpn.diagnose_carrier("evil;rm").await.unwrap_err();
         assert!(matches!(err, crate::error::Error::Parse(_)), "got {err:?}");
         // скрипт мог вызываться только ради --help, но не ради diagnose
