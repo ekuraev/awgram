@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::auth::{resolve_role, Role};
 use crate::bot::menu;
+use crate::bot::network::{self, LongOpGuard};
 use crate::bot::render::{self, format_client_card, format_stats};
 use crate::bot::State;
 use crate::config::Config;
@@ -126,6 +127,16 @@ pub enum Action {
     MoveClientTo(Option<i64>, String),
     GroupScopeAsk,
     GroupScopeSet(ListScope),
+    // --- Раздел «🌐 Сеть» (только владелец) ---
+    Network,
+    NetBlockRuAsk(crate::vpn::BlockRuOp),
+    NetBlockRuRun(crate::vpn::BlockRuOp),
+    NetPortAsk,
+    NetPortRun(u32),
+    NetExitAsk,
+    NetExitOffAsk,
+    /// `None` — выключить адрес выхода.
+    NetExitRun(Option<std::net::Ipv4Addr>),
     Unknown,
 }
 
@@ -161,8 +172,30 @@ fn parse_callback(data: &str) -> Action {
         "aip:skip" => Action::RouteSkip,
         "aip:apply" => Action::RouteApply,
         "diag:none" => Action::DiagnoseRun(None),
+        "net" => Action::Network,
+        "net:br:on" => Action::NetBlockRuAsk(crate::vpn::BlockRuOp::On),
+        "net:br:off" => Action::NetBlockRuAsk(crate::vpn::BlockRuOp::Off),
+        // «Обновить список» не меняет, открыто или закрыто, — без подтверждения.
+        "net:br:upd" | "net:br:go:upd" => Action::NetBlockRuRun(crate::vpn::BlockRuOp::Update),
+        "net:br:go:on" => Action::NetBlockRuRun(crate::vpn::BlockRuOp::On),
+        "net:br:go:off" => Action::NetBlockRuRun(crate::vpn::BlockRuOp::Off),
+        "net:port" => Action::NetPortAsk,
+        "net:exit" => Action::NetExitAsk,
+        "net:exit:off" => Action::NetExitOffAsk,
+        "net:exit:go:off" => Action::NetExitRun(None),
         _ => {
-            if let Some(v) = data.strip_prefix("diag:") {
+            if let Some(v) = data.strip_prefix("net:port:go:") {
+                // Значение из callback проверяется как ввод: подделанный порт
+                // не доходит до инсталлера. «Не текущий» решает сам скрипт
+                // при запуске (`changed:false`).
+                crate::vpn::validate::parse_port_input(v, 0)
+                    .map(Action::NetPortRun)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("net:exit:go:") {
+                crate::vpn::validate::parse_exit_ip_input(v)
+                    .map(|ip| Action::NetExitRun(Some(ip)))
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("diag:") {
                 // Идентификатор оператора — [a-z0-9_]+; иное не пропускаем к скрипту.
                 if !v.is_empty()
                     && v.bytes()
@@ -465,7 +498,7 @@ fn user_id_of_cb(q: &CallbackQuery) -> i64 {
     q.from.id.0 as i64
 }
 
-fn now_epoch() -> i64 {
+pub(super) fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -558,7 +591,7 @@ fn unknown_action_text(lang: Lang) -> &'static str {
 ///   (пустой markup), чтобы в чате не висели две живых клавиатуры. Если
 ///   старое уже удалено — `edit_message_reply_markup` тоже упадёт, ошибку
 ///   игнорируем.
-async fn edit_or_send(
+pub(super) async fn edit_or_send(
     bot: &Bot,
     chat: ChatId,
     msg_id: MessageId,
@@ -628,7 +661,7 @@ async fn show_expiry_edit(
                     chat,
                     msg_id,
                     i18n::not_found(lang),
-                    home_menu(role, lang),
+                    home_menu(role, lang, &vpn.caps().await),
                 )
                 .await;
             }
@@ -639,7 +672,7 @@ async fn show_expiry_edit(
                 chat,
                 msg_id,
                 i18n::error_text(lang, &e),
-                home_menu(role, lang),
+                home_menu(role, lang, &vpn.caps().await),
             )
             .await;
         }
@@ -721,7 +754,12 @@ async fn apply_client_expiry(
     edit_or_send(bot, chat, pid, text, card).await;
 }
 
-async fn progress(bot: &Bot, chat: ChatId, msg_id: MessageId, text: String) -> MessageId {
+pub(super) async fn progress(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    text: String,
+) -> MessageId {
     let edit = bot
         .edit_message_text(chat, msg_id, text.clone())
         .reply_markup(InlineKeyboardMarkup::default())
@@ -803,7 +841,14 @@ async fn run_diagnose(
             i18n::error_text(lang, &e)
         }
     };
-    edit_or_send(bot, chat, pid, text, menu::main_menu(lang)).await;
+    edit_or_send(
+        bot,
+        chat,
+        pid,
+        text,
+        menu::main_menu(lang, &vpn.caps().await),
+    )
+    .await;
 }
 
 /// Рендер экрана «⚙️ Авто-бэкап»: текущее расписание, ближайший запуск
@@ -908,10 +953,14 @@ async fn show_routes(
 
 /// Домашняя клавиатура по роли: владельцу — полное меню, групповому админу —
 /// его сокращённое (кнопка смены группы при нескольких группах).
-pub fn home_menu(role: &Role, lang: Lang) -> InlineKeyboardMarkup {
+pub fn home_menu(
+    role: &Role,
+    lang: Lang,
+    caps: &crate::vpn::InstallerCaps,
+) -> InlineKeyboardMarkup {
     match role {
         Role::GroupAdmin(groups) => menu::ga_main_menu(lang, groups.len() > 1),
-        _ => menu::main_menu(lang),
+        _ => menu::main_menu(lang, caps),
     }
 }
 
@@ -1048,7 +1097,16 @@ fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
         | MoveClientAsk(_)
         | MoveClientTo(_, _)
         | GroupScopeAsk
-        | GroupScopeSet(_) => role.is_owner(),
+        | GroupScopeSet(_)
+        // Раздел «Сеть»; текстовые шаги (порт, адрес) проверяют роль заново.
+        | Network
+        | NetBlockRuAsk(_)
+        | NetBlockRuRun(_)
+        | NetPortAsk
+        | NetPortRun(_)
+        | NetExitAsk
+        | NetExitOffAsk
+        | NetExitRun(_) => role.is_owner(),
     }
 }
 
@@ -1140,11 +1198,13 @@ async fn show_settings(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, s
 /// `notice` — строка результата только что выполненного действия (админ удалён,
 /// инвайт отозван). Она идёт первой строкой карточки, а не отдельным
 /// сообщением: результат виден, а чат не растёт.
+#[allow(clippy::too_many_arguments)]
 async fn show_group_card(
     bot: &Bot,
     chat: ChatId,
     msg_id: MessageId,
     lang: Lang,
+    vpn: &Vpn,
     settings: &Store,
     id: i64,
     notice: Option<String>,
@@ -1155,7 +1215,7 @@ async fn show_group_card(
             chat,
             msg_id,
             i18n::not_found(lang),
-            menu::main_menu(lang),
+            menu::main_menu(lang, &vpn.caps().await),
         )
         .await;
         return;
@@ -1499,7 +1559,7 @@ async fn message_handler(
                             let kb = if client_in_scope(&role, &settings, &valid) {
                                 menu::confirm_recreate(lang, &valid)
                             } else {
-                                home_menu(&role, lang)
+                                home_menu(&role, lang, &vpn.caps().await)
                             };
                             edit_or_send(
                                 &bot,
@@ -1646,7 +1706,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -1746,6 +1806,89 @@ async fn message_handler(
             }
             dialogue.exit().await?;
         }
+        State::AwaitingPort { current, prompt } => {
+            // Права — заново, как в остальных шагах диалога.
+            if !role.is_owner() {
+                edit_or_send(
+                    &bot,
+                    msg.chat.id,
+                    prompt,
+                    i18n::access_denied(lang),
+                    home_menu(&role, lang, &vpn.caps().await),
+                )
+                .await;
+                dialogue.exit().await?;
+                return Ok(());
+            }
+            // «Не текущий» — по свежему check: порт могли сменить, пока шёл
+            // диалог; при сбое check — тот, что показан в вопросе.
+            let current = match vpn.check().await {
+                Ok(r) => r.port.number,
+                Err(e) => {
+                    tracing::warn!(error = %e, "check при вводе порта провалился");
+                    current
+                }
+            };
+            let raw = msg.text().unwrap_or_default().to_string();
+            match crate::vpn::validate::parse_port_input(&raw, current) {
+                Ok(port) => {
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        i18n::confirm_port(lang, current, port),
+                        menu::net_confirm_menu(lang, &format!("net:port:go:{port}")),
+                    )
+                    .await;
+                    dialogue.exit().await?;
+                }
+                Err(e) => {
+                    let warn = match e {
+                        crate::vpn::validate::ValidateError::SamePort => i18n::same_port(lang),
+                        _ => i18n::bad_port(lang),
+                    };
+                    let text = format!("{warn}\n\n{}", i18n::ask_port(lang, current));
+                    edit_or_send(&bot, msg.chat.id, prompt, text, menu::net_back_menu(lang)).await;
+                    dialogue
+                        .update(State::AwaitingPort { current, prompt })
+                        .await?;
+                }
+            }
+        }
+        State::AwaitingExitIp { prompt } => {
+            if !role.is_owner() {
+                edit_or_send(
+                    &bot,
+                    msg.chat.id,
+                    prompt,
+                    i18n::access_denied(lang),
+                    home_menu(&role, lang, &vpn.caps().await),
+                )
+                .await;
+                dialogue.exit().await?;
+                return Ok(());
+            }
+            let raw = msg.text().unwrap_or_default().to_string();
+            match crate::vpn::validate::parse_exit_ip_input(&raw) {
+                Ok(ip) => {
+                    let ip = ip.to_string();
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        i18n::confirm_exit_ip(lang, Some(&ip)),
+                        menu::net_confirm_menu(lang, &format!("net:exit:go:{ip}")),
+                    )
+                    .await;
+                    dialogue.exit().await?;
+                }
+                Err(_) => {
+                    let text =
+                        format!("{}\n\n{}", i18n::bad_exit_ip(lang), i18n::ask_exit_ip(lang));
+                    edit_or_send(&bot, msg.chat.id, prompt, text, menu::net_back_menu(lang)).await;
+                }
+            }
+        }
         State::AwaitingClientExpiry { name, prompt } => {
             // Права — заново: клиента могли перенести в чужую группу.
             if !may_edit_expiry(&role, &settings, &name) {
@@ -1754,7 +1897,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -1941,7 +2084,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             i18n::group_created(lang, &raw),
-                            menu::main_menu(lang),
+                            menu::main_menu(lang, &vpn.caps().await),
                         )
                         .await;
                         dialogue.update(State::Idle).await?;
@@ -1964,7 +2107,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             i18n::error_text(lang, &err),
-                            menu::main_menu(lang),
+                            menu::main_menu(lang, &vpn.caps().await),
                         )
                         .await;
                         dialogue.update(State::Idle).await?;
@@ -2002,6 +2145,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             lang,
+                            &vpn,
                             &settings,
                             id,
                             Some(i18n::group_renamed(lang, &raw)),
@@ -2026,7 +2170,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             i18n::not_found(lang),
-                            menu::main_menu(lang),
+                            menu::main_menu(lang, &vpn.caps().await),
                         )
                         .await;
                         dialogue.update(State::Idle).await?;
@@ -2038,7 +2182,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             i18n::error_text(lang, &err),
-                            menu::main_menu(lang),
+                            menu::main_menu(lang, &vpn.caps().await),
                         )
                         .await;
                         dialogue.update(State::Idle).await?;
@@ -2071,6 +2215,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             lang,
+                            &vpn,
                             &settings,
                             id,
                             Some(i18n::group_quota_set(lang, quota)),
@@ -2083,7 +2228,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             i18n::not_found(lang),
-                            menu::main_menu(lang),
+                            menu::main_menu(lang, &vpn.caps().await),
                         )
                         .await;
                     }
@@ -2124,6 +2269,7 @@ async fn message_handler(
                             msg.chat.id,
                             prompt,
                             lang,
+                            &vpn,
                             &settings,
                             id,
                             Some(i18n::admin_added(lang, new_admin, &gname)),
@@ -2370,7 +2516,7 @@ async fn message_handler(
                     },
                     _ => {
                         bot.send_message(msg.chat.id, render::pad_width(&i18n::menu_title(lang)))
-                            .reply_markup(menu::main_menu(lang))
+                            .reply_markup(menu::main_menu(lang, &vpn.caps().await))
                             .parse_mode(ParseMode::Html)
                             .await?;
                     }
@@ -2409,7 +2555,7 @@ async fn finish_add(
     group: Option<i64>,
     role: &Role,
 ) {
-    let home = home_menu(role, lang);
+    let home = home_menu(role, lang, &vpn.caps().await);
     let pid = progress(bot, chat, msg_id, i18n::creating(lang)).await;
     // Квота группы: проверка непосредственно перед созданием. Best-effort:
     // при двух конкурентных созданиях обе проверки могут пройти до add —
@@ -2630,7 +2776,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang),
+                    home_menu(role, lang, &vpn.caps().await),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2682,7 +2828,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang),
+                    home_menu(role, lang, &vpn.caps().await),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2714,7 +2860,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang),
+                    home_menu(role, lang, &vpn.caps().await),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2808,7 +2954,7 @@ async fn finish_bulk(
     allowed_ips: Option<&str>,
     uid: i64,
 ) {
-    let home = menu::main_menu(lang);
+    let home = menu::main_menu(lang, &vpn.caps().await);
     let pid = progress(bot, chat, msg_id, i18n::bulk_creating(lang)).await;
 
     // 1. Генерация имён (slug из настроек — единый для всей пачки, как в add).
@@ -3088,6 +3234,7 @@ async fn callback_handler(
     cfg: Arc<Config>,
     vpn: Arc<Vpn>,
     settings: Arc<Store>,
+    long_op: Arc<LongOpGuard>,
 ) -> HandlerResult {
     bot.answer_callback_query(q.id.clone()).await.ok();
 
@@ -3122,6 +3269,16 @@ async fn callback_handler(
     if !authorize(&action, &role, &settings) {
         return Ok(());
     }
+    // Контекст фоновой задачи раздела «Сеть»: клоны живут дольше обработчика.
+    let net_ctx = || network::OpCtx {
+        bot: bot.clone(),
+        vpn: Arc::clone(&vpn),
+        store: Arc::clone(&settings),
+        chat,
+        lang,
+        uid,
+        clients_dir: cfg.clients_dir.clone(),
+    };
     match action {
         Action::Menu => {
             dialogue.update(State::Idle).await?;
@@ -3148,7 +3305,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         i18n::menu_title(lang),
-                        menu::main_menu(lang),
+                        menu::main_menu(lang, &vpn.caps().await),
                     )
                     .await;
                 }
@@ -3197,7 +3354,7 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang),
+                home_menu(&role, lang, &vpn.caps().await),
                 role.is_owner(),
             )
             .await;
@@ -3224,7 +3381,7 @@ async fn callback_handler(
                 uid,
                 p,
                 scope,
-                home_menu(&role, lang),
+                home_menu(&role, lang, &vpn.caps().await),
                 role.is_owner(),
             )
             .await;
@@ -3271,7 +3428,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         format_stats(lang, &clients, now, &summary, &top),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                 }
@@ -3281,7 +3438,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         i18n::error_text(lang, &e),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                 }
@@ -3318,7 +3475,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         i18n::not_found(lang),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                 }
@@ -3329,7 +3486,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::error_text(lang, &e),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
             }
@@ -3443,7 +3600,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::deleted(lang, &name),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
             }
@@ -3454,7 +3611,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::error_text(lang, &e),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
             }
@@ -3487,7 +3644,14 @@ async fn callback_handler(
                             i18n::error_text(lang, &e)
                         }
                     };
-                    finish_below(&bot, chat, pid, text, home_menu(&role, lang)).await;
+                    finish_below(
+                        &bot,
+                        chat,
+                        pid,
+                        text,
+                        home_menu(&role, lang, &vpn.caps().await),
+                    )
+                    .await;
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "regen провалился");
@@ -3496,7 +3660,7 @@ async fn callback_handler(
                         chat,
                         pid,
                         i18n::error_text(lang, &e),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                 }
@@ -3527,7 +3691,14 @@ async fn callback_handler(
                     i18n::error_text(lang, &e)
                 }
             };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            edit_or_send(
+                &bot,
+                chat,
+                pid,
+                text,
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
         }
         Action::Add => {
             // Групповой админ без выбранной группы не может создавать «в никуда» —
@@ -3559,7 +3730,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                     return Ok(());
@@ -3620,7 +3791,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        home_menu(&role, lang),
+                        home_menu(&role, lang, &vpn.caps().await),
                     )
                     .await;
                     return Ok(());
@@ -3692,7 +3863,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
                 return Ok(());
@@ -3729,7 +3900,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
                 return Ok(());
@@ -3759,7 +3930,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang),
+                    home_menu(&role, lang, &vpn.caps().await),
                 )
                 .await;
                 return Ok(());
@@ -3813,7 +3984,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    menu::main_menu(lang),
+                    menu::main_menu(lang, &vpn.caps().await),
                 )
                 .await;
                 return Ok(());
@@ -3829,7 +4000,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        menu::main_menu(lang),
+                        menu::main_menu(lang, &vpn.caps().await),
                     )
                     .await;
                     return Ok(());
@@ -3858,7 +4029,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        menu::main_menu(lang),
+                        menu::main_menu(lang, &vpn.caps().await),
                     )
                     .await;
                     return Ok(());
@@ -3918,7 +4089,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        menu::main_menu(lang),
+                        menu::main_menu(lang, &vpn.caps().await),
                     )
                     .await;
                     return Ok(());
@@ -4118,7 +4289,14 @@ async fn callback_handler(
                     i18n::error_text(lang, &e)
                 }
             };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            edit_or_send(
+                &bot,
+                chat,
+                pid,
+                text,
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
         }
         Action::RepairModule => {
             let pid = progress(&bot, chat, msg_id, i18n::creating(lang)).await;
@@ -4132,7 +4310,14 @@ async fn callback_handler(
                     i18n::error_text(lang, &e)
                 }
             };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            edit_or_send(
+                &bot,
+                chat,
+                pid,
+                text,
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
         }
         Action::Lang(code) => {
             if let Some(l) = i18n::parse_lang(&code) {
@@ -4144,7 +4329,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 i18n::menu_title(lang),
-                menu::main_menu(lang),
+                menu::main_menu(lang, &vpn.caps().await),
             )
             .await;
         }
@@ -4203,7 +4388,7 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang),
+                home_menu(&role, lang, &vpn.caps().await),
                 role.is_owner(),
             )
             .await;
@@ -4576,7 +4761,14 @@ async fn callback_handler(
                     i18n::error_text(lang, &e)
                 }
             };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            edit_or_send(
+                &bot,
+                chat,
+                pid,
+                text,
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
         }
         Action::BackupUpload => {
             edit_or_send(
@@ -4609,7 +4801,14 @@ async fn callback_handler(
                     i18n::error_text(lang, &e)
                 }
             };
-            edit_or_send(&bot, chat, pid, text, menu::main_menu(lang)).await;
+            edit_or_send(
+                &bot,
+                chat,
+                pid,
+                text,
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
         }
         Action::Diagnose => {
             let carriers = vpn.caps().await.carriers;
@@ -4660,7 +4859,7 @@ async fn callback_handler(
                 .await?;
         }
         Action::GroupCard(id) => {
-            show_group_card(&bot, chat, msg_id, lang, &settings, id, None).await;
+            show_group_card(&bot, chat, msg_id, lang, &vpn, &settings, id, None).await;
         }
         Action::GroupRenameAsk(id) => {
             edit_or_send(
@@ -4719,6 +4918,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 lang,
+                &vpn,
                 &settings,
                 id,
                 Some(i18n::admin_removed(lang, admin_uid)),
@@ -4752,7 +4952,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 i18n::group_deleted(lang, &name),
-                menu::main_menu(lang),
+                menu::main_menu(lang, &vpn.caps().await),
             )
             .await;
         }
@@ -4804,7 +5004,7 @@ async fn callback_handler(
                     chat,
                     pid,
                     i18n::group_deleted(lang, &name),
-                    menu::main_menu(lang),
+                    menu::main_menu(lang, &vpn.caps().await),
                 )
                 .await;
             } else {
@@ -4816,7 +5016,7 @@ async fn callback_handler(
                     chat,
                     pid,
                     i18n::error_text(lang, &err),
-                    menu::main_menu(lang),
+                    menu::main_menu(lang, &vpn.caps().await),
                 )
                 .await;
             }
@@ -4878,6 +5078,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 lang,
+                &vpn,
                 &settings,
                 id,
                 Some(i18n::invite_revoked(lang)),
@@ -5018,10 +5219,92 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang),
+                home_menu(&role, lang, &vpn.caps().await),
                 role.is_owner(),
             )
             .await;
+        }
+        Action::Network => {
+            dialogue.update(State::Idle).await?;
+            network::show(&bot, chat, msg_id, lang, &vpn).await;
+        }
+        Action::NetBlockRuAsk(op) => {
+            let go = match op {
+                crate::vpn::BlockRuOp::On => "net:br:go:on",
+                crate::vpn::BlockRuOp::Off => "net:br:go:off",
+                crate::vpn::BlockRuOp::Update => "net:br:go:upd",
+            };
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::confirm_block_ru(lang, op),
+                menu::net_confirm_menu(lang, go),
+            )
+            .await;
+        }
+        Action::NetPortAsk => match vpn.check().await {
+            Ok(report) => {
+                let current = report.port.number;
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::ask_port(lang, current),
+                    menu::net_back_menu(lang),
+                )
+                .await;
+                dialogue
+                    .update(State::AwaitingPort {
+                        current,
+                        prompt: msg_id,
+                    })
+                    .await?;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "check перед сменой порта провалился");
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::error_text(lang, &e),
+                    menu::net_back_menu(lang),
+                )
+                .await;
+            }
+        },
+        Action::NetExitAsk => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_exit_ip(lang),
+                menu::net_back_menu(lang),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingExitIp { prompt: msg_id })
+                .await?;
+        }
+        Action::NetExitOffAsk => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::confirm_exit_ip(lang, None),
+                menu::net_confirm_menu(lang, "net:exit:go:off"),
+            )
+            .await;
+        }
+        // Подтверждённые длинные операции — в фон (см. `network::start`).
+        Action::NetBlockRuRun(op) => {
+            network::start(net_ctx(), msg_id, &long_op, network::NetOp::BlockRu(op)).await;
+        }
+        Action::NetPortRun(port) => {
+            network::start(net_ctx(), msg_id, &long_op, network::NetOp::Port(port)).await;
+        }
+        Action::NetExitRun(ip) => {
+            network::start(net_ctx(), msg_id, &long_op, network::NetOp::ExitIp(ip)).await;
         }
         Action::Unknown => {
             edit_or_send(
@@ -5029,7 +5312,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 unknown_action_text(lang).to_string(),
-                home_menu(&role, lang),
+                home_menu(&role, lang, &vpn.caps().await),
             )
             .await;
         }
@@ -5038,8 +5321,8 @@ async fn callback_handler(
 }
 
 /// dptree-схема для `Dispatcher`. Зависимости (`Arc<Vpn>`, `Arc<Config>`,
-/// `Arc<Store>`, `InMemStorage<State>`) регистрируются в `main` через
-/// `dptree::deps![...]`.
+/// `Arc<Store>`, `Arc<LongOpGuard>`, `InMemStorage<State>`) регистрируются в
+/// `main` через `dptree::deps![...]`.
 pub fn schema() -> teloxide::dispatching::UpdateHandler<Box<dyn std::error::Error + Send + Sync>> {
     dptree::entry()
         .enter_dialogue::<Update, InMemStorage<State>, State>()
@@ -5583,7 +5866,7 @@ mod tests {
     #[test]
     fn empty_list_screen_no_clients_keeps_home_menu() {
         // Клиентов нет вообще — фильтровать нечего, остаётся домашнее меню.
-        let home = menu::main_menu(Lang::Ru);
+        let home = menu::main_menu(Lang::Ru, &crate::vpn::InstallerCaps::default());
         let (text, kb) = empty_list_screen(
             Lang::Ru,
             0,
@@ -5606,7 +5889,7 @@ mod tests {
             crate::vpn::model::ClientFilter::All,
             true,
             Some("family"),
-            menu::main_menu(Lang::Ru),
+            menu::main_menu(Lang::Ru, &crate::vpn::InstallerCaps::default()),
         );
         assert_eq!(text, i18n::clients_empty_filtered(Lang::Ru));
         let dbg = format!("{kb:?}");
@@ -5691,7 +5974,7 @@ mod tests {
         }
 
         let keyboards = vec![
-            menu::main_menu(Lang::Ru),
+            menu::main_menu(Lang::Ru, &crate::vpn::InstallerCaps::default()),
             menu::expiry_menu(Lang::Ru),
             menu::client_card(
                 Lang::Ru,
@@ -5889,6 +6172,14 @@ mod tests {
             MoveClientTo(None, "s".into()),
             GroupScopeAsk,
             GroupScopeSet(crate::store::ListScope::All),
+            Network,
+            NetBlockRuAsk(crate::vpn::BlockRuOp::On),
+            NetBlockRuRun(crate::vpn::BlockRuOp::On),
+            NetPortAsk,
+            NetPortRun(443),
+            NetExitAsk,
+            NetExitOffAsk,
+            NetExitRun(None),
             Unknown,
         ];
 
@@ -5989,6 +6280,14 @@ mod tests {
                 MoveClientTo(_, _) => {}
                 GroupScopeAsk => {}
                 GroupScopeSet(_) => {}
+                Network => {}
+                NetBlockRuAsk(_) => {}
+                NetBlockRuRun(_) => {}
+                NetPortAsk => {}
+                NetPortRun(_) => {}
+                NetExitAsk => {}
+                NetExitOffAsk => {}
+                NetExitRun(_) => {}
                 Unknown => {}
             }
         }
@@ -6152,6 +6451,33 @@ mod tests {
             ),
             (Action::GroupScopeAsk, true, false),
             (Action::GroupScopeSet(ListScope::All), true, false),
+            // Раздел «Сеть» — только владелец.
+            (Action::Network, true, false),
+            (
+                Action::NetBlockRuAsk(crate::vpn::BlockRuOp::On),
+                true,
+                false,
+            ),
+            (
+                Action::NetBlockRuAsk(crate::vpn::BlockRuOp::Off),
+                true,
+                false,
+            ),
+            (
+                Action::NetBlockRuRun(crate::vpn::BlockRuOp::Update),
+                true,
+                false,
+            ),
+            (Action::NetPortAsk, true, false),
+            (Action::NetPortRun(443), true, false),
+            (Action::NetExitAsk, true, false),
+            (Action::NetExitOffAsk, true, false),
+            (Action::NetExitRun(None), true, false),
+            (
+                Action::NetExitRun(Some(std::net::Ipv4Addr::new(198, 51, 100, 2))),
+                true,
+                false,
+            ),
         ];
 
         // Ассерт полноты: на каждый вариант Action (образцы из
@@ -6227,5 +6553,67 @@ mod tests {
         assert_eq!(parse_callback("aip:t:0.0.0.0/0"), Action::Unknown);
         assert_eq!(parse_callback("aip:"), Action::Unknown);
         assert_eq!(parse_callback("aip"), Action::Unknown);
+    }
+
+    #[test]
+    fn parse_callback_network() {
+        use crate::vpn::BlockRuOp;
+        use std::net::Ipv4Addr;
+        assert_eq!(parse_callback("net"), Action::Network);
+        assert_eq!(
+            parse_callback("net:br:on"),
+            Action::NetBlockRuAsk(BlockRuOp::On)
+        );
+        assert_eq!(
+            parse_callback("net:br:off"),
+            Action::NetBlockRuAsk(BlockRuOp::Off)
+        );
+        // «Обновить список» — без подтверждения.
+        assert_eq!(
+            parse_callback("net:br:upd"),
+            Action::NetBlockRuRun(BlockRuOp::Update)
+        );
+        assert_eq!(
+            parse_callback("net:br:go:on"),
+            Action::NetBlockRuRun(BlockRuOp::On)
+        );
+        assert_eq!(
+            parse_callback("net:br:go:off"),
+            Action::NetBlockRuRun(BlockRuOp::Off)
+        );
+        assert_eq!(parse_callback("net:port"), Action::NetPortAsk);
+        assert_eq!(parse_callback("net:port:go:443"), Action::NetPortRun(443));
+        assert_eq!(parse_callback("net:exit"), Action::NetExitAsk);
+        assert_eq!(parse_callback("net:exit:off"), Action::NetExitOffAsk);
+        assert_eq!(parse_callback("net:exit:go:off"), Action::NetExitRun(None));
+        assert_eq!(
+            parse_callback("net:exit:go:198.51.100.2"),
+            Action::NetExitRun(Some(Ipv4Addr::new(198, 51, 100, 2)))
+        );
+    }
+
+    #[test]
+    fn parse_callback_network_revalidates_values() {
+        // callback_data подделывается — значение проверяется так же, как ввод.
+        for bad in [
+            "net:",
+            "net:br",
+            "net:br:go:",
+            "net:br:go:status",
+            "net:br:maybe",
+            "net:port:go:",
+            "net:port:go:0",
+            "net:port:go:0443",
+            "net:port:go:65536",
+            "net:port:go:443;rm",
+            "net:exit:go:",
+            "net:exit:go:198.51.100.2/32",
+            "net:exit:go:::1",
+            "net:exit:go:999.1.1.1",
+            "net:exit:go:127.0.0.1",
+            "net:xyz",
+        ] {
+            assert_eq!(parse_callback(bad), Action::Unknown, "{bad}");
+        }
     }
 }

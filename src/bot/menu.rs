@@ -11,8 +11,10 @@ fn cb(text: &str, data: &str) -> InlineKeyboardButton {
     InlineKeyboardButton::callback(text.to_string(), data.to_string())
 }
 
-pub fn main_menu(lang: Lang) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
+/// Главное меню владельца. «🌐 Сеть» — если инсталлер знает хоть одну из
+/// команд раздела (`block-ru`, `port`, `exit-ip`).
+pub fn main_menu(lang: Lang, caps: &crate::vpn::InstallerCaps) -> InlineKeyboardMarkup {
+    let mut rows = vec![
         vec![cb(&i18n::btn_clients(lang), "list")],
         vec![cb(&i18n::btn_add(lang), "add")],
         vec![cb(&i18n::btn_bulk(lang), "addbulk")],
@@ -26,8 +28,71 @@ pub fn main_menu(lang: Lang) -> InlineKeyboardMarkup {
             cb(&i18n::btn_restart(lang), "restart"),
             cb(&i18n::btn_repair(lang), "repair"),
         ],
-        vec![cb(&i18n::btn_groups(lang), "groups")],
-        vec![cb(&i18n::btn_settings(lang), "settings")],
+    ];
+    if caps.block_ru || caps.port || caps.exit_ip {
+        rows.push(vec![cb(&i18n::btn_network(lang), "net")]);
+    }
+    rows.push(vec![cb(&i18n::btn_groups(lang), "groups")]);
+    rows.push(vec![cb(&i18n::btn_settings(lang), "settings")]);
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Кнопки экрана «Сеть» — только поддержанные инсталлером действия.
+/// `block_ru: None` — состояние не прочиталось: видны и «Включить», и
+/// «Выключить» (как адрес выхода на старых инсталлерах).
+pub fn network_menu(
+    lang: Lang,
+    caps: &crate::vpn::InstallerCaps,
+    block_ru: Option<&crate::vpn::wire::BlockRuState>,
+    exit: &crate::bot::network::ExitIpView,
+) -> InlineKeyboardMarkup {
+    use crate::bot::network::ExitIpView;
+    let mut rows = Vec::new();
+    if caps.block_ru {
+        let enabled = block_ru.map(|s| s.enabled);
+        if enabled != Some(true) {
+            rows.push(vec![cb(&i18n::btn_net_block_ru_on(lang), "net:br:on")]);
+        }
+        if enabled != Some(false) {
+            rows.push(vec![cb(&i18n::btn_net_block_ru_off(lang), "net:br:off")]);
+        }
+        if enabled == Some(true) {
+            rows.push(vec![cb(&i18n::btn_net_block_ru_update(lang), "net:br:upd")]);
+        }
+    }
+    if caps.port {
+        rows.push(vec![cb(&i18n::btn_net_port(lang), "net:port")]);
+    }
+    if caps.exit_ip {
+        rows.push(vec![cb(&i18n::btn_net_exit(lang), "net:exit")]);
+        if *exit != ExitIpView::Off {
+            rows.push(vec![cb(&i18n::btn_net_exit_off(lang), "net:exit:off")]);
+        }
+    }
+    rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Подтверждение действия раздела «Сеть»: «Да» несёт значение в callback
+/// (`net:port:go:443`), «Назад» — на экран раздела.
+pub fn net_confirm_menu(lang: Lang, go: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(&i18n::btn_net_yes(lang), go)],
+        vec![cb(&i18n::btn_net_back(lang), "net")],
+    ])
+}
+
+/// Одна кнопка возврата на экран «Сеть»: шаги ввода, отказы, итоги, когда
+/// состояние раздела не перечиталось.
+pub fn net_back_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_net_back(lang), "net")]])
+}
+
+/// Итог смены порта, когда часть клиентов не перевыпущена.
+pub fn net_port_partial_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(&i18n::btn_regen_all(lang), "regen_all")],
+        vec![cb(&i18n::btn_net_back(lang), "net")],
     ])
 }
 
@@ -964,7 +1029,7 @@ mod tests {
 
     #[test]
     fn main_menu_has_expected_actions() {
-        let data = all_callback_data(&main_menu(Lang::Ru));
+        let data = all_callback_data(&main_menu(Lang::Ru, &no_caps()));
         for expected in [
             "list", "add", "addbulk", "stats", "backup", "check", "diagnose", "restart", "repair",
             "settings",
@@ -982,7 +1047,7 @@ mod tests {
 
     #[test]
     fn main_menu_has_restart_and_repair() {
-        let data = all_callback_data(&main_menu(Lang::Ru));
+        let data = all_callback_data(&main_menu(Lang::Ru, &no_caps()));
         assert!(data.contains(&"restart".to_string()));
         assert!(data.contains(&"repair".to_string()));
     }
@@ -2061,7 +2126,7 @@ mod tests {
 
     #[test]
     fn main_menu_has_groups_button() {
-        let dbg = format!("{:?}", main_menu(Lang::Ru));
+        let dbg = format!("{:?}", main_menu(Lang::Ru, &no_caps()));
         assert!(dbg.contains("\"groups\""));
     }
 
@@ -2228,5 +2293,107 @@ mod tests {
     #[test]
     fn cancel_menu_returns_to_main_menu() {
         assert_eq!(all_callback_data(&cancel_menu(Lang::Ru)), vec!["menu"]);
+    }
+
+    fn net_caps(block_ru: bool, port: bool, exit_ip: bool) -> crate::vpn::InstallerCaps {
+        crate::vpn::InstallerCaps {
+            block_ru,
+            port,
+            exit_ip,
+            ..crate::vpn::InstallerCaps::default()
+        }
+    }
+
+    #[test]
+    fn main_menu_net_button_only_with_caps() {
+        let has_net = |c: &crate::vpn::InstallerCaps| {
+            all_callback_data(&main_menu(Lang::Ru, c)).contains(&"net".to_string())
+        };
+        assert!(!has_net(&no_caps()));
+        assert!(has_net(&net_caps(true, false, false)));
+        assert!(has_net(&net_caps(false, true, false)));
+        assert!(has_net(&net_caps(false, false, true)));
+        // У группового админа своё меню — без «Сети» при любых caps.
+        assert!(!all_callback_data(&ga_main_menu(Lang::Ru, true)).contains(&"net".to_string()));
+    }
+
+    #[test]
+    fn network_menu_shows_only_supported_buttons() {
+        use crate::bot::network::ExitIpView;
+        use crate::vpn::wire::BlockRuState;
+        let on = BlockRuState {
+            enabled: true,
+            ..BlockRuState::default()
+        };
+        let off = BlockRuState::default();
+        fn net(
+            c: crate::vpn::InstallerCaps,
+            b: Option<&BlockRuState>,
+            e: &ExitIpView,
+        ) -> Vec<String> {
+            all_callback_data(&network_menu(Lang::Ru, &c, b, e))
+        }
+
+        // Только block-ru.
+        let d = net(net_caps(true, false, false), Some(&off), &ExitIpView::Off);
+        assert!(d.contains(&"net:br:on".to_string()));
+        assert!(!d.contains(&"net:br:off".to_string()));
+        assert!(
+            !d.contains(&"net:br:upd".to_string()),
+            "обновить — только при enabled"
+        );
+        assert!(!d
+            .iter()
+            .any(|x| x.starts_with("net:port") || x.starts_with("net:exit")));
+        assert!(d.contains(&"menu".to_string()));
+        let d = net(net_caps(true, false, false), Some(&on), &ExitIpView::Off);
+        assert!(!d.contains(&"net:br:on".to_string()));
+        assert!(d.contains(&"net:br:off".to_string()));
+        assert!(d.contains(&"net:br:upd".to_string()));
+        // Состояние не прочиталось — обе кнопки, без «Обновить».
+        let d = net(net_caps(true, false, false), None, &ExitIpView::Off);
+        assert!(d.contains(&"net:br:on".to_string()));
+        assert!(d.contains(&"net:br:off".to_string()));
+        assert!(!d.contains(&"net:br:upd".to_string()));
+
+        // Только порт.
+        let d = net(net_caps(false, true, false), None, &ExitIpView::Off);
+        assert!(d.contains(&"net:port".to_string()));
+        assert!(!d
+            .iter()
+            .any(|x| x.starts_with("net:br") || x.starts_with("net:exit")));
+
+        // Только адрес выхода.
+        let d = net(net_caps(false, false, true), None, &ExitIpView::Off);
+        assert!(d.contains(&"net:exit".to_string()));
+        assert!(!d.contains(&"net:exit:off".to_string()), "выключать нечего");
+        assert!(!d
+            .iter()
+            .any(|x| x.starts_with("net:br") || x.starts_with("net:port")));
+        let d = net(
+            net_caps(false, false, true),
+            None,
+            &ExitIpView::On("198.51.100.2".into()),
+        );
+        assert!(d.contains(&"net:exit:off".to_string()));
+        let d = net(net_caps(false, false, true), None, &ExitIpView::Unknown);
+        assert!(d.contains(&"net:exit".to_string()));
+        assert!(
+            d.contains(&"net:exit:off".to_string()),
+            "неизвестен — обе кнопки"
+        );
+    }
+
+    #[test]
+    fn net_confirm_carries_value_and_back() {
+        let d = all_callback_data(&net_confirm_menu(Lang::Ru, "net:port:go:443"));
+        assert_eq!(d, vec!["net:port:go:443".to_string(), "net".to_string()]);
+    }
+
+    #[test]
+    fn port_partial_menu_offers_regen_all() {
+        let d = all_callback_data(&net_port_partial_menu(Lang::Ru));
+        assert!(d.contains(&"regen_all".to_string()));
+        assert!(d.contains(&"net".to_string()));
     }
 }

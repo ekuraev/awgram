@@ -4,6 +4,7 @@ use std::sync::Arc;
 use teloxide::dispatching::dialogue::InMemStorage;
 use teloxide::prelude::*;
 
+use awgram::bot::network::LongOpGuard;
 use awgram::bot::{handlers, State};
 use awgram::config::Config;
 use awgram::store::Store;
@@ -81,7 +82,13 @@ async fn main() {
 
     tracing::info!("запуск long polling");
     Dispatcher::builder(bot, handlers::schema())
-        .dependencies(dptree::deps![InMemStorage::<State>::new(), cfg, vpn, store])
+        .dependencies(dptree::deps![
+            InMemStorage::<State>::new(),
+            cfg,
+            vpn,
+            store,
+            Arc::new(LongOpGuard::new())
+        ])
         .enable_ctrlc_handler()
         .build()
         .dispatch()

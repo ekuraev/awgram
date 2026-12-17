@@ -8,6 +8,12 @@ pub enum ValidateError {
     BadName,
     #[error("срок должен быть в формате Nh/Nd/Nw, например 12h, 10d, 3w")]
     BadExpiry,
+    #[error("порт — число от 1 до 65535 без ведущего нуля")]
+    BadPort,
+    #[error("порт совпадает с текущим")]
+    SamePort,
+    #[error("адрес — IPv4 без маски")]
+    BadIpv4,
 }
 
 fn name_re() -> &'static Regex {
@@ -708,6 +714,42 @@ fn selection_from_exclude(value: &str, vpn_subnet: Option<&str>) -> Option<Route
         Some(sel)
     } else {
         None
+    }
+}
+
+/// Новый UDP-порт сервера: `^[1-9][0-9]{0,4}$`, не больше 65535 и не равен
+/// `current` — те же правила, что у `manage port`. Нижние порты не
+/// запрещаются: против DPI апстрим советует `443`.
+pub fn parse_port_input(raw: &str, current: u32) -> Result<u32, ValidateError> {
+    let v = raw.trim();
+    let digits_ok = matches!(v.as_bytes().first(), Some(b'1'..=b'9'))
+        && v.len() <= 5
+        && v.bytes().all(|b| b.is_ascii_digit());
+    let port = match v.parse::<u32>() {
+        Ok(p) if digits_ok && p <= 65535 => p,
+        _ => return Err(ValidateError::BadPort),
+    };
+    if port == current {
+        return Err(ValidateError::SamePort);
+    }
+    Ok(port)
+}
+
+/// Адрес выхода: только IPv4 без маски.
+/// Заведомо невозможные адреса (`0.0.0.0`, loopback, multicast, broadcast)
+/// отсекаются сразу, остальное (адрес на интерфейсе, не адрес входа)
+/// проверяет инсталлер.
+pub fn parse_exit_ip_input(raw: &str) -> Result<Ipv4Addr, ValidateError> {
+    match raw.trim().parse::<Ipv4Addr>() {
+        Ok(ip)
+            if !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()) =>
+        {
+            Ok(ip)
+        }
+        _ => Err(ValidateError::BadIpv4),
     }
 }
 
@@ -1706,5 +1748,51 @@ mod tests {
             assert_eq!(RouteKey::parse_str(k.as_str()), Some(k));
         }
         assert!(RouteKey::parse_str("nope").is_none());
+    }
+
+    #[test]
+    fn parse_port_input_rules() {
+        assert_eq!(parse_port_input("443", 51820), Ok(443));
+        assert_eq!(parse_port_input(" 65535 ", 51820), Ok(65535));
+        assert_eq!(parse_port_input("1", 51820), Ok(1));
+        for bad in [
+            "0", "0443", "65536", "99999", "123456", "abc", "", "-1", "+443", "44 3",
+        ] {
+            assert_eq!(
+                parse_port_input(bad, 51820),
+                Err(ValidateError::BadPort),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_port_input("51820", 51820),
+            Err(ValidateError::SamePort)
+        );
+    }
+
+    #[test]
+    fn parse_exit_ip_input_ipv4_only() {
+        assert_eq!(
+            parse_exit_ip_input(" 198.51.100.2 "),
+            Ok(Ipv4Addr::new(198, 51, 100, 2))
+        );
+        for bad in [
+            "198.51.100.2/32",
+            "::1",
+            "999.1.1.1",
+            "",
+            "198.51.100",
+            "0.0.0.0",
+            "127.0.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "1.2.3.4;rm",
+        ] {
+            assert_eq!(
+                parse_exit_ip_input(bad),
+                Err(ValidateError::BadIpv4),
+                "{bad:?}"
+            );
+        }
     }
 }

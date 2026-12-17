@@ -1,5 +1,6 @@
 pub mod handlers;
 pub mod menu;
+pub mod network;
 pub mod render;
 
 use teloxide::types::MessageId;
@@ -148,6 +149,16 @@ pub enum State {
     AwaitingBackupUpload {
         prompt: MessageId,
     },
+    // --- раздел «🌐 Сеть» (только владелец) ---
+    /// Новый порт; `current` — только для текста вопроса: при применении
+    /// «не текущий» сверяется со свежим `check`.
+    AwaitingPort {
+        current: u32,
+        prompt: MessageId,
+    },
+    AwaitingExitIp {
+        prompt: MessageId,
+    },
 }
 
 #[cfg(test)]
@@ -190,6 +201,17 @@ mod tests {
             prompt: MessageId(1),
         };
         let _ = State::AwaitingBackupUpload {
+            prompt: MessageId(1),
+        };
+    }
+
+    #[test]
+    fn network_states_exist() {
+        let _ = State::AwaitingPort {
+            current: 51820,
+            prompt: MessageId(1),
+        };
+        let _ = State::AwaitingExitIp {
             prompt: MessageId(1),
         };
     }

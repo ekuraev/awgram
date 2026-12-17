@@ -2755,6 +2755,311 @@ pub fn group_label_line(lang: Lang, group: &str) -> String {
     }
 }
 
+// --- раздел «🌐 Сеть» ---
+pub fn btn_network(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🌐 Сеть",
+        Lang::En => "🌐 Network",
+    }
+    .to_string()
+}
+pub fn btn_net_back(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⬅️ К разделу «Сеть»",
+        Lang::En => "⬅️ Back to Network",
+    }
+    .to_string()
+}
+pub fn btn_net_yes(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "✅ Да",
+        Lang::En => "✅ Yes",
+    }
+    .to_string()
+}
+pub fn btn_net_block_ru_on(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🇷🇺 Включить запрет РФ",
+        Lang::En => "🇷🇺 Enable Russia block",
+    }
+    .to_string()
+}
+pub fn btn_net_block_ru_off(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🇷🇺 Выключить запрет РФ",
+        Lang::En => "🇷🇺 Disable Russia block",
+    }
+    .to_string()
+}
+pub fn btn_net_block_ru_update(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🔄 Обновить список сетей РФ",
+        Lang::En => "🔄 Update the Russian networks list",
+    }
+    .to_string()
+}
+pub fn btn_net_port(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🔌 Сменить порт",
+        Lang::En => "🔌 Change port",
+    }
+    .to_string()
+}
+pub fn btn_net_exit(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🚪 Адрес выхода",
+        Lang::En => "🚪 Exit address",
+    }
+    .to_string()
+}
+pub fn btn_net_exit_off(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🚪 Выключить адрес выхода",
+        Lang::En => "🚪 Disable exit address",
+    }
+    .to_string()
+}
+
+/// Заголовок экрана «Сеть».
+pub fn net_title(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🌐 <b>Сеть</b>",
+        Lang::En => "🌐 <b>Network</b>",
+    }
+    .to_string()
+}
+pub fn net_loading(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Читаю настройки сети…",
+        Lang::En => "⏳ Reading network settings…",
+    }
+    .to_string()
+}
+pub fn net_port_line(lang: Lang, port: u32) -> String {
+    match lang {
+        Lang::Ru => format!("🔌 Порт: {port}/udp"),
+        Lang::En => format!("🔌 Port: {port}/udp"),
+    }
+}
+pub fn net_exit_on_line(lang: Lang, ip: &str) -> String {
+    let ip = html_escape(ip);
+    match lang {
+        Lang::Ru => format!("🚪 Адрес выхода: {ip}"),
+        Lang::En => format!("🚪 Exit address: {ip}"),
+    }
+}
+pub fn net_exit_off_line(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🚪 Адрес выхода: по умолчанию (основной адрес сервера)",
+        Lang::En => "🚪 Exit address: default (the server's main address)",
+    }
+    .to_string()
+}
+/// Инсталлер до v6.5.0 не сообщает адрес выхода в `check --json`.
+pub fn net_exit_unknown_line(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🚪 Адрес выхода: неизвестен (инсталлер старше v6.5.0)",
+        Lang::En => "🚪 Exit address: unknown (installer older than v6.5.0)",
+    }
+    .to_string()
+}
+/// block-ru выключен и остатков нет (`block_ru_line` вернул `None`).
+pub fn net_block_ru_off_line(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🇷🇺 Запрет РФ: выключен",
+        Lang::En => "🇷🇺 Russia block: off",
+    }
+    .to_string()
+}
+pub fn net_block_ru_unreadable_line(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ Запрет РФ: состояние не прочиталось",
+        Lang::En => "⚠️ Russia block: state could not be read",
+    }
+    .to_string()
+}
+
+pub fn ask_port(lang: Lang, current: u32) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "🔌 Текущий порт: <b>{current}</b>/udp.\nВведите новый номер порта: от 1 до 65535, без ведущего нуля. Против блокировок по DPI часто советуют 443."
+        ),
+        Lang::En => format!(
+            "🔌 Current port: <b>{current}</b>/udp.\nEnter the new port number: 1 to 65535, no leading zero. Against DPI blocking 443 is often recommended."
+        ),
+    }
+}
+pub fn bad_port(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ Нужно число от 1 до 65535 без ведущего нуля.",
+        Lang::En => "⚠️ A number from 1 to 65535 without a leading zero is required.",
+    }
+    .to_string()
+}
+pub fn same_port(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ Сервер уже работает на этом порту — введите другой.",
+        Lang::En => "⚠️ The server already uses this port — enter another one.",
+    }
+    .to_string()
+}
+pub fn ask_exit_ip(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🚪 Введите IPv4-адрес выхода (без маски). Он должен быть на интерфейсе сервера — например, дополнительный адрес от провайдера.",
+        Lang::En => "🚪 Enter the IPv4 exit address (no mask). It must be on a server interface — for example, an additional address from the provider.",
+    }
+    .to_string()
+}
+pub fn bad_exit_ip(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⚠️ Нужен IPv4-адрес без маски, например 198.51.100.2.",
+        Lang::En => "⚠️ An IPv4 address without a mask is required, e.g. 198.51.100.2.",
+    }
+    .to_string()
+}
+
+/// Подтверждение block-ru: что закроется (или откроется) для клиентов.
+pub fn confirm_block_ru(lang: Lang, op: crate::vpn::BlockRuOp) -> String {
+    use crate::vpn::BlockRuOp;
+    match (lang, op) {
+        (Lang::Ru, BlockRuOp::On) => "🇷🇺 <b>Включить запрет РФ?</b>\nКлиенты VPN не смогут открывать сайты и сервисы на российских IPv4-адресах: банки, госуслуги, маркетплейсы, российские хостинги.\nЕсли на сервере нет ipset, бот поставит пакеты — это может занять до 15 минут.",
+        (Lang::En, BlockRuOp::On) => "🇷🇺 <b>Enable the Russia block?</b>\nVPN clients will not reach sites and services on Russian IPv4 addresses: banks, government services, marketplaces, Russian hosting.\nIf the server has no ipset, packages will be installed — this may take up to 15 minutes.",
+        (Lang::Ru, BlockRuOp::Off) => "🇷🇺 <b>Выключить запрет РФ?</b>\nКлиентам VPN снова откроются российские адреса.",
+        (Lang::En, BlockRuOp::Off) => "🇷🇺 <b>Disable the Russia block?</b>\nRussian addresses become reachable for VPN clients again.",
+        (Lang::Ru, BlockRuOp::Update) => "🔄 <b>Обновить список сетей РФ?</b>",
+        (Lang::En, BlockRuOp::Update) => "🔄 <b>Update the Russian networks list?</b>",
+    }
+    .to_string()
+}
+/// Подтверждение смены порта: перевыпуск всех и файрвол провайдера.
+pub fn confirm_port(lang: Lang, old: u32, new: u32) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "🔌 <b>Сменить порт {old} → {new}/udp?</b>\n⚠️ Все клиенты будут перевыпущены — каждому нужно заново импортировать конфиг.\nЕсли у провайдера сервера свой файрвол, откройте там новый UDP-порт {new}."
+        ),
+        Lang::En => format!(
+            "🔌 <b>Change the port {old} → {new}/udp?</b>\n⚠️ Every client will be regenerated — each one has to import the config again.\nIf the server provider has its own firewall, open the new UDP port {new} there."
+        ),
+    }
+}
+/// Подтверждение адреса выхода; `None` — выключить.
+pub fn confirm_exit_ip(lang: Lang, ip: Option<&str>) -> String {
+    let restart = match lang {
+        Lang::Ru => "Сервис перезапустится, клиенты отключатся на несколько секунд.",
+        Lang::En => "The service will restart, clients will drop for a few seconds.",
+    };
+    match (lang, ip) {
+        (Lang::Ru, Some(ip)) => format!(
+            "🚪 <b>Задать адрес выхода {}?</b>\n{restart}",
+            html_escape(ip)
+        ),
+        (Lang::En, Some(ip)) => format!(
+            "🚪 <b>Set the exit address {}?</b>\n{restart}",
+            html_escape(ip)
+        ),
+        (Lang::Ru, None) => format!(
+            "🚪 <b>Выключить адрес выхода?</b>\nКлиенты будут выходить через основной адрес сервера. {restart}"
+        ),
+        (Lang::En, None) => format!(
+            "🚪 <b>Disable the exit address?</b>\nClients will go out through the server's main address. {restart}"
+        ),
+    }
+}
+
+/// Длинная операция ушла в фон; итог придёт правкой этого же сообщения.
+pub fn long_op_running(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Выполняется, пришлю итог сюда. Это может занять до 20 минут.",
+        Lang::En => "⏳ Running, the result will appear here. This may take up to 20 minutes.",
+    }
+    .to_string()
+}
+pub fn long_op_busy(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⏳ Уже выполняется другая операция с сетью — дождитесь её итога.",
+        Lang::En => "⏳ Another network operation is already running — wait for its result.",
+    }
+    .to_string()
+}
+
+/// Итог `block-ru on|off|update`: состояние как в проверке, «изменено/без
+/// изменений» и после включения — где задать свои сети.
+pub fn block_ru_result(
+    lang: Lang,
+    op: crate::vpn::BlockRuOp,
+    out: &crate::vpn::wire::BlockRuOut,
+    extra_path: &str,
+) -> String {
+    let mut lines =
+        vec![block_ru_line(lang, &out.state).unwrap_or_else(|| net_block_ru_off_line(lang))];
+    match (lang, out.changed) {
+        (Lang::Ru, Some(true)) => lines.push("✅ Изменено.".to_string()),
+        (Lang::En, Some(true)) => lines.push("✅ Changed.".to_string()),
+        (Lang::Ru, Some(false)) => lines.push("Без изменений.".to_string()),
+        (Lang::En, Some(false)) => lines.push("No changes.".to_string()),
+        (_, None) => {}
+    }
+    if op == crate::vpn::BlockRuOp::On {
+        let p = html_escape(extra_path);
+        lines.push(match lang {
+            Lang::Ru => format!("\n💡 Свои сети для запрета можно добавить в <code>{p}</code>."),
+            Lang::En => format!("\n💡 Your own networks to block go into <code>{p}</code>."),
+        });
+    }
+    lines.join("\n")
+}
+/// Итог `port`. Частичный успех (`changed` и `failed > 0`) — сколько
+/// перевыпущено и сколько нет; кнопку «Перевыпустить всех» даёт клавиатура.
+pub fn port_result(lang: Lang, out: &crate::vpn::wire::PortOut) -> String {
+    let (old, new) = (out.old, out.new);
+    if !out.changed {
+        return match lang {
+            Lang::Ru => format!("🔌 Порт уже {new}/udp — ничего не менялось."),
+            Lang::En => format!("🔌 The port is already {new}/udp — nothing changed."),
+        };
+    }
+    let firewall = match lang {
+        Lang::Ru => format!("Если у провайдера сервера свой файрвол, откройте там UDP-порт {new}."),
+        Lang::En => {
+            format!("If the server provider has its own firewall, open UDP port {new} there.")
+        }
+    };
+    let done = out.regenerated.unwrap_or(0);
+    match (lang, out.failed.unwrap_or(0)) {
+        (Lang::Ru, 0) => format!(
+            "✅ Порт сменён: {old} → {new}/udp. Перевыпущено клиентов: {done} — каждому нужно заново импортировать конфиг.\n{firewall}"
+        ),
+        (Lang::En, 0) => format!(
+            "✅ Port changed: {old} → {new}/udp. Clients regenerated: {done} — each one has to import the config again.\n{firewall}"
+        ),
+        (Lang::Ru, failed) => format!(
+            "⚠️ Порт сменён: {old} → {new}/udp, но перевыпущены не все: перевыпущено {done}, не удалось {failed}. Клиенты со старым конфигом не подключатся — перевыпустите всех.\n{firewall}"
+        ),
+        (Lang::En, failed) => format!(
+            "⚠️ Port changed: {old} → {new}/udp, but not every client was regenerated: regenerated {done}, failed {failed}. Clients with the old config will not connect — regenerate all.\n{firewall}"
+        ),
+    }
+}
+/// Итог `exit-ip`: пустая строка — адрес выхода выключен.
+pub fn exit_ip_result(lang: Lang, out: &crate::vpn::wire::ExitIpOut) -> String {
+    let main = match (lang, out.exit_ip.is_empty()) {
+        (Lang::Ru, true) => {
+            "✅ Адрес выхода выключен: клиенты выходят через основной адрес сервера.".to_string()
+        }
+        (Lang::En, true) => {
+            "✅ Exit address disabled: clients go out through the server's main address."
+                .to_string()
+        }
+        (Lang::Ru, false) => format!("✅ Адрес выхода: {}", html_escape(&out.exit_ip)),
+        (Lang::En, false) => format!("✅ Exit address: {}", html_escape(&out.exit_ip)),
+    };
+    match (lang, out.changed) {
+        (_, true) => main,
+        (Lang::Ru, false) => format!("{main} (без изменений)"),
+        (Lang::En, false) => format!("{main} (no changes)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3648,5 +3953,87 @@ mod tests {
         let exc = routes_title(Lang::Ru, "a", None, None, RouteMode::Exclude);
         assert!(exc.contains("исключ"), "{exc}");
         assert!(exc.contains("Ничего не выбрано"), "{exc}");
+    }
+
+    #[test]
+    fn net_results_texts() {
+        use crate::vpn::wire::{BlockRuOut, BlockRuState, ExitIpOut, PortOut};
+        use crate::vpn::BlockRuOp;
+        let port = |changed, regenerated, failed| PortOut {
+            ok: None,
+            old: 51820,
+            new: 443,
+            changed,
+            regenerated,
+            failed,
+        };
+        for l in [Lang::Ru, Lang::En] {
+            assert!(port_result(l, &port(false, None, None)).contains("443"));
+            let partial = port_result(l, &port(true, Some(3), Some(1)));
+            assert!(partial.contains('3') && partial.contains('1'), "{partial}");
+            assert!(partial.starts_with("⚠️"), "{partial}");
+            assert!(port_result(l, &port(true, Some(4), Some(0))).starts_with("✅"));
+        }
+        let ru = port_result(Lang::Ru, &port(true, Some(3), Some(1)));
+        assert!(ru.contains("перевыпущено 3, не удалось 1"), "{ru}");
+
+        let off = ExitIpOut {
+            ok: Some(true),
+            exit_ip: String::new(),
+            changed: true,
+        };
+        assert!(exit_ip_result(Lang::Ru, &off).contains("выключен"));
+        let on = ExitIpOut {
+            exit_ip: "198.51.100.2<".into(),
+            changed: false,
+            ..off
+        };
+        let ru = exit_ip_result(Lang::Ru, &on);
+        assert!(
+            ru.contains("198.51.100.2&lt;") && ru.contains("без изменений"),
+            "{ru}"
+        );
+
+        let out = BlockRuOut {
+            state: BlockRuState {
+                enabled: true,
+                in_force: Some(true),
+                networks: Some(12),
+                ..BlockRuState::default()
+            },
+            changed: Some(true),
+        };
+        let ru = block_ru_result(Lang::Ru, BlockRuOp::On, &out, "/root/awg/block-ru.extra<");
+        assert!(ru.contains("12 сетей") && ru.contains("Изменено"), "{ru}");
+        assert!(
+            ru.contains("<code>/root/awg/block-ru.extra&lt;</code>"),
+            "{ru}"
+        );
+        let upd = block_ru_result(Lang::En, BlockRuOp::Update, &out, "/x");
+        assert!(
+            !upd.contains("/x"),
+            "подсказка — только после включения: {upd}"
+        );
+        let gone = BlockRuOut {
+            state: BlockRuState::default(),
+            changed: Some(false),
+        };
+        let ru = block_ru_result(Lang::Ru, BlockRuOp::Off, &gone, "/x");
+        assert!(
+            ru.contains("выключен") && ru.contains("Без изменений"),
+            "{ru}"
+        );
+    }
+
+    #[test]
+    fn net_confirm_texts() {
+        let ru = confirm_port(Lang::Ru, 51820, 443);
+        assert!(
+            ru.contains("перевыпущены") && ru.contains("файрвол"),
+            "{ru}"
+        );
+        let en = confirm_exit_ip(Lang::En, Some("1.2.3.4<"));
+        assert!(en.contains("1.2.3.4&lt;") && en.contains("restart"), "{en}");
+        assert!(confirm_exit_ip(Lang::Ru, None).contains("перезапустится"));
     }
 }
