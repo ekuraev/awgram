@@ -1464,6 +1464,90 @@ pub fn status_label_mark(lang: Lang, mark: &str) -> String {
     }
 }
 
+/// Текст отказа инсталлера (`Error::Refused`): что произошло и что делать.
+fn refusal_text(lang: Lang, r: &crate::error::Refusal) -> String {
+    use crate::error::Refusal as R;
+    let (ru, en) = match r {
+        R::NameTaken => (
+            "⚠️ Имя занято: клиент или файлы с таким именем уже есть.",
+            "⚠️ The name is taken: a client or files with this name already exist.",
+        ),
+        R::BothFolders => (
+            "⚠️ Файлы клиента лежат в двух папках — оставьте одну копию и повторите.",
+            "⚠️ The client's files are in both folders — keep a single copy and try again.",
+        ),
+        R::NoExpiry => (
+            "⚠️ У клиента нет срока действия — продлевать нечего.",
+            "⚠️ The client has no expiry — there is nothing to extend.",
+        ),
+        R::ExpiryUnreadable => (
+            "⚠️ Срок клиента не читается — задайте его заново.",
+            "⚠️ The client's expiry is unreadable — set it again.",
+        ),
+        R::CronMissing => (
+            "⚠️ Срок записан, но задание cron не установлено — клиент не отключится сам. Повторите установку инсталлера.",
+            "⚠️ The expiry is saved, but the cron job is not installed — the client will not be disabled automatically. Rerun the installer.",
+        ),
+        R::ConfigBusy => (
+            "⏳ Конфигурация занята другой операцией. Повторите через минуту.",
+            "⏳ The configuration is busy with another operation. Try again in a minute.",
+        ),
+        R::PortBusy => (
+            "⚠️ Порт занят другой службой. Выберите другой.",
+            "⚠️ The port is used by another service. Pick another one.",
+        ),
+        R::PortInvalid => (
+            "⚠️ Недопустимый порт.",
+            "⚠️ Invalid port.",
+        ),
+        R::RolledBack => (
+            "⚠️ Изменение не удалось и откачено: сервер в прежнем состоянии.",
+            "⚠️ The change failed and was rolled back: the server is in its previous state.",
+        ),
+        R::RollbackIncomplete => (
+            "❗ Изменение не удалось, откат неполный — проверьте сервер вручную.",
+            "❗ The change failed and the rollback is incomplete — check the server manually.",
+        ),
+        R::ExitNotOnInterface => (
+            "⚠️ Этого адреса нет на интерфейсах сервера.",
+            "⚠️ This address is not on any of the server's interfaces.",
+        ),
+        R::ExitEqualsEntry => (
+            "⚠️ Адрес выхода совпадает с адресом входа — укажите другой.",
+            "⚠️ The exit address equals the entry address — pick another one.",
+        ),
+        R::ExitWithIpv6 => (
+            "⚠️ Адрес выхода не поддерживается вместе с IPv6-туннелем.",
+            "⚠️ An exit address is not supported together with the IPv6 tunnel.",
+        ),
+        R::ExitInvalid => (
+            "⚠️ Недопустимый адрес выхода.",
+            "⚠️ Invalid exit address.",
+        ),
+        R::BlockRuNotDownloaded => (
+            "⚠️ Список российских сетей не скачался. Проверьте доступ сервера в интернет.",
+            "⚠️ The list of Russian networks was not downloaded. Check the server's internet access.",
+        ),
+        R::BlockRuOff => (
+            "⚠️ Запрет российских адресов выключен.",
+            "⚠️ Blocking Russian addresses is off.",
+        ),
+        R::BlockRuBusy => (
+            "⏳ Запрет российских адресов сейчас меняется другой операцией. Повторите позже.",
+            "⏳ Blocking Russian addresses is being changed by another operation. Try later.",
+        ),
+        R::BlockRuIncomplete => (
+            "❗ Запрет российских адресов снят не до конца — проверьте сервер вручную.",
+            "❗ Blocking Russian addresses was removed incompletely — check the server manually.",
+        ),
+    };
+    match lang {
+        Lang::Ru => ru,
+        Lang::En => en,
+    }
+    .to_string()
+}
+
 // --- ошибки (локализованные, без утечки stderr) ---
 pub fn error_text(lang: Lang, err: &Error) -> String {
     match (lang, err) {
@@ -1499,6 +1583,7 @@ pub fn error_text(lang: Lang, err: &Error) -> String {
             "❌ The backup archive isn't readable. In hardened mode the bot needs the access granted by awgram-setup and installer v6.3.13 or newer: update the installer and rerun sudo awgram-setup install --mode hardened. Details are in docs/operations.en.md."
         }
         (_, Error::BackupNotFound) => return backup_not_found(lang),
+        (lang, Error::Refused(r)) => return refusal_text(lang, r),
         (Lang::Ru, Error::BackupNoSpace { need, free }) => {
             return format!(
                 "❌ Недостаточно места на диске: нужно {}, свободно {}. Удалите старые бэкапы или уменьшите «Хранить».",
@@ -2733,6 +2818,19 @@ mod tests {
     }
 
     #[test]
+    fn error_text_refused_is_nonempty_and_specific() {
+        use crate::error::{Error, Refusal};
+        let e = Error::Refused(Refusal::RollbackIncomplete);
+        for l in [Lang::Ru, Lang::En] {
+            assert_ne!(
+                error_text(l, &e),
+                error_text(l, &Error::Refused(Refusal::RolledBack))
+            );
+        }
+        assert!(error_text(Lang::Ru, &Error::Refused(Refusal::PortBusy)).contains("занят"));
+    }
+
+    #[test]
     fn error_text_client_exists_is_specific() {
         use crate::error::Error;
         let e = Error::ClientExists("alice".into());
@@ -2879,6 +2977,9 @@ mod tests {
             },
             protocol: None,
             protocol_error: None,
+            endpoint: None,
+            exit_ip: None,
+            block_ru: None,
         };
         let text = check_card(Lang::Ru, &ok);
         assert!(text.contains("✅"));
