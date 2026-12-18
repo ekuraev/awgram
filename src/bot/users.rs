@@ -729,6 +729,15 @@ pub async fn change_expiry(
     show_user_card(bot, chat, msg_id, lang, store, uid, note).await;
 }
 
+/// Почему пользователь не удалён.
+#[derive(Debug, PartialEq)]
+pub(super) enum UserDeleteFail {
+    /// Столько конфигов не удалилось — пользователь оставлен.
+    ConfigsLeft(usize),
+    /// Не удалилась строка пользователя (ошибка БД, залогирована).
+    Db,
+}
+
 /// Удаление пользователя владельцем под замком ростера (выпуск пользователем
 /// тоже под ним — между удалением конфигов и строки ничего не проскочит).
 /// `with_configs` — сначала снести все живые конфиги; если хоть один не
@@ -739,7 +748,7 @@ pub(super) async fn remove_user_locked(
     actor: i64,
     uid: i64,
     with_configs: bool,
-) -> Result<(), usize> {
+) -> Result<(), UserDeleteFail> {
     let _roster = vpn.roster_lock().lock().await;
     if with_configs {
         let mut failed = 0usize;
@@ -763,10 +772,12 @@ pub(super) async fn remove_user_locked(
             }
         }
         if failed > 0 {
-            return Err(failed);
+            return Err(UserDeleteFail::ConfigsLeft(failed));
         }
     }
-    store.remove_user(uid);
+    if !store.remove_user(uid) {
+        return Err(UserDeleteFail::Db);
+    }
     store.log_event(
         now_epoch(),
         EventKind::UserRemove,
@@ -813,15 +824,13 @@ pub async fn delete_user(
             let note = i18n::user_deleted(lang, &label, with_configs);
             render_users(bot, chat, pid, lang, store, 0, Some(note)).await;
         }
-        Err(left) => {
-            edit_or_send(
-                bot,
-                chat,
-                pid,
-                i18n::user_delete_partial(lang, &label, left),
-                menu::user_card_menu(lang, uid),
-            )
-            .await;
+        Err(fail) => {
+            let text = match fail {
+                UserDeleteFail::ConfigsLeft(left) => i18n::user_delete_partial(lang, &label, left),
+                // Пользователю «доступ отозван» не пишем — он не удалён.
+                UserDeleteFail::Db => i18n::user_delete_failed(lang, &label),
+            };
+            edit_or_send(bot, chat, pid, text, menu::user_card_menu(lang, uid)).await;
         }
     }
 }
@@ -1713,12 +1722,45 @@ esac
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn failed_user_row_removal_is_reported() {
+        let (_d, vpn) = vpn_stub();
+        let store = store_with_user(3);
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_user_delete BEFORE DELETE ON users
+                     BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            remove_user_locked(&vpn, &store, 1, 42, false).await,
+            Err(UserDeleteFail::Db)
+        );
+        assert!(store.user(42).is_some());
+        let logged: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind='user_remove'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(logged, 0, "событие удаления не пишется");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn failed_config_removal_keeps_the_user() {
         let (_d, vpn) = vpn_stub();
         let store = store_with_user(3);
         store.set_client_owner("k7q-ok", Some(42), 10);
         store.set_client_owner("k7q-bad", Some(42), 10);
-        assert_eq!(remove_user_locked(&vpn, &store, 1, 42, true).await, Err(1));
+        assert_eq!(
+            remove_user_locked(&vpn, &store, 1, 42, true).await,
+            Err(UserDeleteFail::ConfigsLeft(1))
+        );
         assert!(store.user(42).is_some(), "пользователь остался");
         assert_eq!(store.user_client_names(42), vec!["k7q-bad".to_string()]);
     }

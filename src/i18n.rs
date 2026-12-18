@@ -3447,6 +3447,13 @@ pub fn user_delete_partial(lang: Lang, label: &str, left: usize) -> String {
         ),
     }
 }
+pub fn user_delete_failed(lang: Lang, label: &str) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!("⚠️ Не удалось удалить пользователя <b>{n}</b> — повторите позже."),
+        Lang::En => format!("⚠️ Could not delete user <b>{n}</b> — try again later."),
+    }
+}
 /// Сообщение самому пользователю при удалении.
 pub fn user_access_revoked(lang: Lang) -> String {
     pick(

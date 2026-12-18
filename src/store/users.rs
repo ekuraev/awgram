@@ -260,9 +260,10 @@ impl Store {
     }
 
     /// Удаляет пользователя; его клиенты остаются в clients без владельца
-    /// (удаление самих VPN-клиентов — дело вызывающего).
-    pub fn remove_user(&self, user_id: i64) {
-        if let Err(e) = self.with_conn(|c| {
+    /// (удаление самих VPN-клиентов — дело вызывающего). false — ошибка БД
+    /// (залогирована), ничего не изменилось.
+    pub fn remove_user(&self, user_id: i64) -> bool {
+        match self.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute(
                 "UPDATE clients SET owner_user_id=NULL WHERE owner_user_id=?1",
@@ -271,7 +272,11 @@ impl Store {
             tx.execute("DELETE FROM users WHERE user_id=?1", [user_id])?;
             tx.commit()
         }) {
-            tracing::error!(error = %e, user_id, "не удалось удалить пользователя");
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, user_id, "не удалось удалить пользователя");
+                false
+            }
         }
     }
 
@@ -672,7 +677,7 @@ mod tests {
         let s = Store::open_in_memory();
         s.add_user(10, "Ivan", None, 1, 100);
         s.set_client_owner("b", Some(10), 100);
-        s.remove_user(10);
+        assert!(s.remove_user(10));
         assert!(s.user(10).is_none());
         assert_eq!(s.client_owner("b"), None);
         let rows: i64 = s
