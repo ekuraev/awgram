@@ -3,6 +3,101 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning — [SemVer](https://semver.org/).
 
+## [0.15.0] — 2026-12-19
+
+### 🇷🇺 Русский
+
+#### ✨ Добавлено
+
+- **Пользователи с самообслуживанием** — третья роль после владельца и
+  группового админа. Владелец добавляет человека один раз, а тот сам
+  выпускает, перевыпускает и удаляет свои конфиги («🔑 Мои конфиги») в
+  пределах личного лимита и срока доступа. Чужих конфигов и экранов
+  владельца пользователь не видит; с группами пользователи не связаны.
+  Имя конфига — метка пользователя с коротким префиксом от бота
+  (`k7q-phone`), не длиннее 15 символов.
+- **Раздел «👥 Пользователи»** у владельца: список с занятыми местами и
+  отметкой срока, карточка пользователя (конфиги, «🔢 Лимит», «⏳ Срок»,
+  удаление вместе с конфигами или с сохранением их как обычных клиентов).
+- **Два способа добавить**: выбор людей из Telegram (до 10 за раз) и
+  одноразовая ссылка-приглашение на 24 часа с отзывом всех ссылок.
+- **Лимит конфигов** 0–50 на пользователя; значение по умолчанию (изначально
+  2) задаётся на экране «Настройки». Удалённый конфиг, в том числе удалённый
+  владельцем, сразу освобождает место. Выпуск проверяет лимит атомарно —
+  гонкой его не обойти.
+- **Срок доступа**, который ведёт бот: предупреждения пользователю и
+  владельцам за 3 дня и за 1 день, по истечении конфиги пользователя
+  удаляются; после продления он выпускает их заново. При остановленном боте
+  удаление откладывается до запуска.
+- **Пауза сроков после восстановления БД бота**: если в снимке есть
+  пользователи, сроки приостанавливаются (в том числе на время самого
+  восстановления), владельцы получают сообщение, а возобновляет их кнопка
+  «▶️ Возобновить сроки» в разделе «Пользователи». Если паузу записать не
+  удалось, результат восстановления говорит об этом прямо.
+- **Передача существующего конфига** пользователю («👤 Передать
+  пользователю») и обратно («↩️ Забрать у пользователя»): имя не меняется,
+  конфиг занимает место в лимите, передать можно и сверх лимита. Конфиг из
+  группы и истёкшему пользователю передать нельзя.
+- Конфиги пользователей помечены 👤 в общем списке, в карточке указан
+  владелец конфига. Групповой админ может быть ещё и пользователем.
+
+#### 🔧 Изменено
+
+- Массовый «Перевыпустить всех» меняет ключи и у конфигов пользователей;
+  бот предупреждает об этом в подтверждении, пользователям придётся
+  перевыпустить конфиги самим.
+- Миграция БД бота v3 → v4 выполняется сама при первом запуске; бэкап БД
+  теперь содержит и пользователей. Изменений в `config.toml` и `install.sh`
+  не требуется.
+- Документация (README, [docs/operations.md](docs/operations.md)): раздел
+  «Пользователи», сроки, пауза после восстановления.
+
+### 🇬🇧 English
+
+#### ✨ Added
+
+- **Self-service users** — a third role after the owner and the group admin.
+  The owner adds a person once, and they issue, reissue and delete their own
+  configs («🔑 My configs») within a personal limit and access deadline. A
+  user never sees other people's configs or the owner's screens; users are
+  not tied to groups. A config name is the user's label with a short
+  bot-chosen prefix (`k7q-phone`), at most 15 characters.
+- **«👥 Users» section** for the owner: a list with used slots and a
+  deadline mark, a user card (configs, «🔢 Limit», «⏳ Deadline», deletion
+  together with the configs or keeping them as ordinary clients).
+- **Two ways to add**: pick people from Telegram (up to 10 at a time) and a
+  one-time invite link valid for 24 hours, with revoke-all.
+- **Config limit** 0–50 per user; the default (initially 2) is set on the
+  Settings screen. A deleted config, including one deleted by the owner,
+  frees its slot at once. Issuing checks the limit atomically, so a race
+  cannot get around it.
+- **Access deadline** kept by the bot: warnings to the user and the owners 3
+  days and 1 day ahead, and at expiry the user's configs are deleted; after
+  an extension they issue configs again. While the bot is stopped, deletion
+  is postponed until it starts.
+- **Deadlines pause after a bot-DB restore**: when the snapshot contains
+  users, deadlines are paused (also during the restore itself), the owners
+  get a message, and the «▶️ Resume deadlines» button in the «Users» section
+  resumes them. If the pause could not be saved, the restore result says so
+  explicitly.
+- **Handing over an existing config** to a user («👤 Hand to a user») and
+  taking it back («↩️ Take back from user»): the name stays, the config takes
+  a slot in the limit, handing over above the limit is allowed. A config in
+  a group, or for an expired user, cannot be handed over.
+- Users' configs are marked 👤 in the common list, and the card shows who
+  owns the config. A group admin can also be a user.
+
+#### 🔧 Changed
+
+- The bulk «Regenerate all» changes the keys of users' configs too; the bot
+  warns about it in the confirmation, and users have to reissue their
+  configs themselves.
+- The bot DB migrates itself v3 → v4 on first start; the DB backup now
+  contains users too. No changes to `config.toml` or `install.sh` are
+  required.
+- Documentation (README, [docs/operations.en.md](docs/operations.en.md)): a
+  «Users» section, deadlines, the pause after a restore.
+
 ## [0.14.0] — 2026-12-18
 
 ### 🇷🇺 Русский
@@ -1768,6 +1863,7 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
+[0.15.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ekuraev/awgram/compare/v0.13.7...v0.14.0
 [0.13.7]: https://github.com/ekuraev/awgram/compare/v0.13.6...v0.13.7
 [0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6
