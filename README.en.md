@@ -112,6 +112,50 @@ configs.
   list, and the card shows who owns the config. The bulk «Regenerate all»
   changes keys of users' configs too — they reissue those themselves.
 
+### Custom texts and announcements
+
+The owner sets the bot's texts in «⚙️ Settings → ✏️ Texts»: eight slots,
+each in two languages (ru and en). The text is sent as an ordinary message
+with Telegram formatting (bold, italic, links, quote, etc.), and before
+saving the bot shows a preview with sample values. If a person's language
+has no text, they see the other language; a slot that is set nowhere works
+as before.
+
+| Slot | Where it appears | Placeholders |
+|---|---|---|
+| 🏷 Service name | instead of «AmneziaWG» in menu headers | — |
+| 👋 Welcome | to a new user when they are added, instead of the standard one | `{service}` `{support}` `{name}` `{limit}` `{date}` |
+| 📢 Announcement | a paragraph under the header for users («My configs») and group admins; the owner does not see it | `{service}` `{support}` |
+| 📄 Config instructions | a separate message after an issued config | `{service}` `{support}` |
+| 🆘 Support | in «Help», on the «My configs» screen, in the expiry messages and in the `{support}` placeholder | `{service}` |
+| ⏳ How to renew | added to the deadline warning and the expiry message | `{service}` `{support}` `{date}` |
+| ℹ️ Help | the «ℹ️ Help» screen for users and group admins (the button is there when «Help» or «Support» is set) | `{service}` `{support}` |
+| ⛔ Reply to strangers | the reply to any message from a person without access | `{service}` `{support}` |
+
+| Placeholder | Value |
+|---|---|
+| `{service}` | the service name («AmneziaWG» by default) |
+| `{support}` | the «Support» slot text (empty if not set) |
+| `{name}` | the person's Telegram name |
+| `{limit}` | their config limit |
+| `{date}` | the access end date or «no end date» |
+
+- 📢 **Announcement**: «👥 Audience» — everyone (users and group admins),
+  users only or group admins only; «⏱ End date» — how long until it is taken
+  down (`3d`, `12h`, `2w`), after which it is no longer shown; «📣 Send to
+  everyone now» — send the announcement to each recipient as a separate
+  message, without waiting for the person to open the bot (one by one, with
+  a report to you; owners and users with an expired deadline do not get
+  it).
+- 🌐 **Language mode**: the «🌐 Languages» button on the Settings screen
+  cycles «both» → «ru only» → «en only». In single-language mode the bot
+  speaks that language to everyone, the user has no «🌐 Language» button,
+  and the texts editor shows only that language. People's saved choices
+  come back when you return to «both».
+- 📤 **File**: «📤 Export» sends `awgram-texts.toml` with all the texts,
+  «📥 Import» applies such a file after a check and a summary. The format
+  and rules are in [docs/operations.en.md](docs/operations.en.md#custom-texts-announcements-and-language-mode).
+
 ### Server
 
 - 🩺 **Check**: card with service, interface, port, module, clients and

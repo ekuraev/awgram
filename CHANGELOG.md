@@ -3,6 +3,108 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning — [SemVer](https://semver.org/).
 
+## [0.16.0] — 2026-12-19
+
+### 🇷🇺 Русский
+
+#### ✨ Добавлено
+
+- **Свои тексты** — «⚙️ Настройки → ✏️ Тексты» у владельца. Восемь
+  слотов на двух языках: «🏷 Название» (вместо AmneziaWG в заголовках),
+  «👋 Приветствие» новому пользователю, «📢 Объявление», «📄 Инструкция к
+  конфигу» (приходит вместе с выданным конфигом), «🆘 Поддержка», «⏳ Как
+  продлить» (приписка к предупреждению о сроке), «ℹ️ Помощь» и «⛔ Ответ
+  посторонним». Текст присылается обычным сообщением с оформлением Telegram,
+  перед сохранением показывается предпросмотр с примерными значениями.
+  Подстановки `{service}`, `{support}`, `{name}`, `{limit}`, `{date}`
+  (в каждом слоте — свой набор); лимиты длины считаются по худшему случаю
+  подстановок. Если на языке человека текст не задан, показывается другой
+  язык.
+- **Объявление**: аудитория («все», «пользователи», «групповые админы»),
+  срок показа (`3d`, `12h`, `2w`) и «📣 Разослать сейчас» — рассылка
+  одним сообщением каждому получателю с отчётом инициатору. Получатели —
+  пользователи и групповые админы; владельцы и пользователи с истёкшим
+  сроком не получают.
+- **Режим языков** на экране «Настройки»: «🌐 Языки»: оба → только ru → только en.
+  В режиме одного языка бот у всех говорит на нём, выбор языка нигде не
+  предлагается, а редактор показывает только этот язык; сохранённые
+  выборы людей возвращаются при возврате в «оба».
+- **Выгрузка и загрузка текстов файлом**: «📤 Выгрузить» присылает
+  `awgram-texts.toml` со всеми слотами и аудиторией объявления, «📥 Загрузить»
+  принимает такой файл, проверяет его целиком, показывает сводку и
+  применяет одной транзакцией. Отсутствующий ключ ничего не меняет, пустая
+  строка очищает язык.
+
+#### 🔧 Изменено
+
+- Текст «⛔ Ответ посторонним» заменяет ответ на любое сообщение человека
+  без доступа, не только на `/start`.
+- Подставляемые значения экранируются и по `"`; имена тегов в тексте
+  нечувствительны к регистру и хранятся строчными.
+- Новый пользователь, у которого язык ещё не сохранён, сначала видит выбор
+  языка, затем приветствие; `/start` тоже доставляет не дошедшее
+  приветствие.
+- В режиме одного языка у пользователя скрыта кнопка «🌐 Язык».
+- Тексты, срок и аудитория объявления и режим языков хранятся в БД бота
+  и входят в её бэкап. Миграция БД не нужна, изменений в `config.toml` и
+  `install.sh` нет.
+- Документация (README, [docs/operations.md](docs/operations.md)): раздел
+  «Свои тексты, объявления и режим языков».
+
+#### 🐛 Исправлено
+
+- Пользователь, добавленный без сохранённого языка, больше не остаётся без
+  приветствия: оно приходит сразу после выбора языка.
+
+### 🇬🇧 English
+
+#### ✨ Added
+
+- **Custom texts** — «⚙️ Settings → ✏️ Texts» for the owner. Eight slots in
+  two languages: «🏷 Service name» (instead of AmneziaWG in headers), «👋
+  Welcome» for a new user, «📢 Announcement», «📄 Config instructions» (sent
+  along with an issued config), «🆘 Support», «⏳ How to renew» (added to the
+  deadline warning), «ℹ️ Help» and «⛔ Reply to strangers». The text is sent
+  as an ordinary message with Telegram formatting, and a preview with
+  sample values is shown before saving. Placeholders `{service}`,
+  `{support}`, `{name}`, `{limit}`, `{date}` (each slot has its own set);
+  length limits are counted for the worst case of the substitutions. If a
+  person's language has no text, the other language is shown.
+- **Announcement**: audience («everyone», «users», «group admins»), display
+  period (`3d`, `12h`, `2w`) and «📣 Send to everyone now» — a broadcast of
+  one message to each recipient with a report to the initiator. Recipients
+  are users and group admins; owners and users with an expired deadline do
+  not get it.
+- **Language mode** on the Settings screen: «🌐 Languages»: both → ru only → en only.
+  In single-language mode the bot speaks that language to everyone, a
+  language choice is offered nowhere, and the editor shows only that
+  language; people's saved choices return when switching back to «both».
+- **Exporting and importing texts as a file**: «📤 Export» sends
+  `awgram-texts.toml` with every slot and the announcement audience, «📥
+  Import» accepts such a file, checks it as a whole, shows a summary and
+  applies it in one transaction. A missing key changes nothing, an empty
+  string clears the language.
+
+#### 🔧 Changed
+
+- The «⛔ Reply to strangers» text replaces the reply to any message from a
+  person without access, not only to `/start`.
+- Substituted values are also escaped for `"`; tag names in a text are
+  case-insensitive and stored in lowercase.
+- A new user with no saved language first sees the language picker, then the
+  welcome; `/start` also delivers a welcome that did not arrive.
+- In single-language mode the user's «🌐 Language» button is hidden.
+- Texts, the announcement's period and audience, and the language mode are
+  stored in the bot DB and travel with its backup. No DB migration, and no
+  changes to `config.toml` or `install.sh`.
+- Documentation (README, [docs/operations.en.md](docs/operations.en.md)): a
+  «Custom texts, announcements and language mode» section.
+
+#### 🐛 Fixed
+
+- A user added with no saved language no longer ends up without a welcome:
+  it arrives right after the language is chosen.
+
 ## [0.15.0] — 2026-12-19
 
 ### 🇷🇺 Русский

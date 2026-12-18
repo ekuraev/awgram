@@ -171,6 +171,128 @@ working).
 bot's DB schema migrates itself (v3 → v4) on the first start of the new
 version.
 
+## Custom texts, announcements and language mode
+
+The owner edits the bot's texts in «⚙️ Settings → ✏️ Texts»; what the slots
+are and where they show up is in the [README](../README.en.md#custom-texts-and-announcements).
+
+**Editing.** In the list pick a slot, press «✏️ ru» or «✏️ en» and send the
+text in one message: Telegram formatting (bold, italic, underline,
+strikethrough, code, code block, link, quote, spoiler) is kept. Before
+writing, the bot shows a preview with sample placeholder values (your name,
+the default limit, a date 30 days ahead): «✅ Save», «✏️ Again» or «Cancel».
+Pressing «Save» on an outdated preview (the dialog was closed, the bot was
+restarted, or a newer preview exists) writes nothing and says so. «👁
+Preview» on the card shows the saved text, «♻️ Reset» removes the slot in
+both languages (for the announcement, together with its audience and
+end date).
+
+**Markup rules and limits.**
+
+- Allowed tags are `b`, `i`, `u`, `s`, `code`, `pre`, `a href`, `blockquote`,
+  `tg-spoiler`; links only with `http`, `https` and `tg`. Any other tag, an
+  unclosed or wrongly nested tag and unescaped `<`, `>`, `&` are rejected
+  with an explanation. Tag names may be written in any case and are stored
+  in lowercase. Premium emoji lose their styling and stay an ordinary
+  character.
+- «Service name» and «Support» are plain single-line text: formatting is
+  dropped, a line break is rejected.
+- An empty (whitespace-only) text is rejected.
+- The limit counts visible characters, without tags, an entity such as
+  `&lt;` is one character, and a placeholder counts at its maximum:
+  `{support}` 200, `{service}` 32, `{name}` 64, `{date}` 20, `{limit}` 2.
+  Slot limits: «Service name» 32, «Welcome» 1000, «Announcement» 600,
+  «Config instructions» 1500, «Support» 200, «How to renew» 600, «Help»
+  3000, «Reply to strangers» 600.
+- A placeholder works only in the slots where it is allowed (see the table in
+  the README); elsewhere `{…}` stays as text. Substituted values are escaped
+  (`<`, `>`, `&`, `"`), so a person's name cannot inject markup.
+- If a slot is empty in the person's language, the other language is used;
+  if it is set nowhere, the bot's standard text applies. «Reply to
+  strangers» replaces the reply to any message from a person without access,
+  not only to `/start`; button presses from such people are still ignored.
+
+**Welcome.** The «Welcome» slot goes to a new user as a separate message. If
+the person has not chosen a language yet, they first see the language
+picker, then the welcome. If the bot could not write to them first, the
+welcome waits and arrives on their first `/start` or language choice.
+
+**Announcement.** It is shown to users (on «My configs») and group admins
+(in their menu) according to the audience; owners do not see it. «⏱ End date»
+takes a number and a unit `h`, `d` or `w` (`12h`, `3d`, `2w`), «✖️ Remove end
+date» makes it open-ended. An expired announcement is not shown but stays
+in the slot.
+
+**Broadcast** («📣 Send to everyone now» on the announcement card) is
+available while the announcement is set and not expired. The bot shows the
+number of recipients and waits for confirmation.
+
+- Recipients are users and group admins per the chosen audience, without
+  duplicates; owners and users with an expired deadline do not get it.
+- Sending is sequential, one message at a time with a pause of about 50 ms,
+  to each person in their language (with the empty-language rule). At most
+  one broadcast runs at a time; pressing again says one is already running.
+- The text is taken at the moment of sending: if the announcement was
+  removed, expired, or the person no longer fits the audience (for example,
+  the user's deadline ran out), nothing is sent to them and they count as
+  not delivered.
+- A recipient the bot cannot write to (never opened the bot or blocked it)
+  also counts as not delivered; the others are not affected. When it
+  finishes, the initiator gets a «delivered / not delivered» report.
+- A broadcast is not resumed after a bot restart: one cut off midway is not
+  finished and sends no report; run it again.
+
+**File.** «📤 Export» sends `awgram-texts.toml`: every slot in both
+languages (unset ones as an empty string) and the announcement audience.
+Edit the file in any editor and upload it back with «📥 Import».
+
+```toml
+version = 1
+
+[welcome]
+ru = """
+Привет, <b>{name}</b>! Ваш лимит — {limit}.
+Доступ до {date}."""
+en = "Hello, <b>{name}</b>! Your limit is {limit}."
+
+[motd]
+ru = "Завтра работы с 02:00 до 03:00"
+en = ""
+audience = "users"
+```
+
+- `version = 1` is required; an unknown version is rejected without parsing
+  the rest. The file is UTF-8, at most 64 KB (a leading BOM is fine).
+- Values are the same HTML that is stored in the slots, with the same tags
+  and limits; for «Service name» and «Support» tags are dropped. `audience`
+  is allowed only in `[motd]` and takes `"all"`, `"users"` or `"admins"`.
+- **A missing key leaves the slot alone. Exactly an empty string `""`
+  clears the language.** A whitespace-only string is an error (not a
+  clear).
+- The file is applied whole or not at all: any error (unknown slot or key,
+  bad markup, over the limit, wrong audience) rejects the whole file; the
+  bot lists the first 10 problems and the number of the rest. An accepted
+  file is first shown as a summary: «will change», «will be cleared»,
+  «unchanged». Changing only the announcement audience also counts as a
+  change. «✅ Apply» writes everything in one transaction; on an outdated
+  summary nothing is applied.
+- The announcement period and the language mode are not part of the file:
+  an import leaves the period and the mode as they are.
+
+**Language mode.** «🌐 Languages» on the Settings screen is stored in the
+bot DB (key `languages`). In single-language mode everyone, owners
+included, gets the interface in that language, the language buttons are
+hidden, and there is no language picker on first start. Choices people made
+earlier are not erased: they apply again after you return to «both». If a
+slot lacks the needed language but the other one is set, the other one is
+shown.
+
+**Where it lives.** The texts, the announcement parameters and the language
+mode are stored in the bot DB (keys `text:<slot>:<ru|en>`, `motd_meta`,
+`languages`; the pending welcome is `welcome_pending:<id>`), not in
+`config.toml`. So they are part of the bot DB backup and come back with it
+on restore. No separate migration is needed: the DB schema did not change.
+
 ## Uninstall
 
 ```bash
