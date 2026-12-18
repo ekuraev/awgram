@@ -1866,6 +1866,7 @@ async fn message_handler(
                         msg.chat.id,
                         prompt,
                         lang,
+                        &vpn,
                         &settings,
                         uid,
                         target,
@@ -5925,7 +5926,7 @@ async fn callback_handler(
         Action::UserExpiryAdd(id, days) => {
             dialogue.update(State::Idle).await?;
             let change = users::ExpiryChange::Add(i64::from(days) * 86_400);
-            users::change_expiry(&bot, chat, msg_id, lang, &settings, uid, id, change).await;
+            users::change_expiry(&bot, chat, msg_id, lang, &vpn, &settings, uid, id, change).await;
         }
         Action::UserExpiryCustomAsk(id) => {
             edit_or_send(
@@ -5946,7 +5947,7 @@ async fn callback_handler(
         Action::UserExpiryClear(id) => {
             dialogue.update(State::Idle).await?;
             let change = users::ExpiryChange::Clear;
-            users::change_expiry(&bot, chat, msg_id, lang, &settings, uid, id, change).await;
+            users::change_expiry(&bot, chat, msg_id, lang, &vpn, &settings, uid, id, change).await;
         }
         Action::UserDeleteAsk(id) => {
             dialogue.update(State::Idle).await?;

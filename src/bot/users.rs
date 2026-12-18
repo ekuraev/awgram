@@ -677,28 +677,23 @@ pub async fn set_limit(
     show_user_card(bot, chat, msg_id, lang, store, uid, Some(note)).await;
 }
 
-/// Меняет срок доступа и показывает карточку. Продление отсчитывается от
-/// текущей даты окончания, если она в будущем, иначе от «сейчас».
-#[allow(clippy::too_many_arguments)]
-pub async fn change_expiry(
-    bot: &Bot,
-    chat: ChatId,
-    msg_id: MessageId,
-    lang: Lang,
+/// Чтение, расчёт и запись нового срока — под замком ростера: им же
+/// пользуется сборщик сроков, и смена срока не вклинится посреди удаления
+/// конфигов истёкшего. `None` — пользователя нет или запись не удалась;
+/// иначе — новый срок (уже записанный и залогированный).
+pub(super) async fn set_expiry_locked(
+    vpn: &Vpn,
     store: &Store,
     actor: i64,
     uid: i64,
     change: ExpiryChange,
-) {
-    let Some(u) = store.user(uid) else {
-        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
-        return;
-    };
-    let now = now_epoch();
+    now: i64,
+) -> Option<Option<i64>> {
+    let _roster = vpn.roster_lock().lock().await;
+    let u = store.user(uid)?;
     let new = apply_expiry(u.expires_at, change, now);
     if !store.set_user_expiry(uid, new) {
-        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
-        return;
+        return None;
     }
     store.log_event(
         now,
@@ -710,8 +705,28 @@ pub async fn change_expiry(
             new.map_or_else(|| "none".to_string(), |t| t.to_string())
         )),
     );
-    let note = i18n::user_expiry_set(lang, new);
-    show_user_card(bot, chat, msg_id, lang, store, uid, Some(note)).await;
+    Some(new)
+}
+
+/// Меняет срок доступа и показывает карточку (уже без замка). Продление
+/// отсчитывается от текущей даты окончания, если она в будущем, иначе от
+/// «сейчас».
+#[allow(clippy::too_many_arguments)]
+pub async fn change_expiry(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    vpn: &Vpn,
+    store: &Store,
+    actor: i64,
+    uid: i64,
+    change: ExpiryChange,
+) {
+    let note = set_expiry_locked(vpn, store, actor, uid, change, now_epoch())
+        .await
+        .map(|new| i18n::user_expiry_set(lang, new));
+    show_user_card(bot, chat, msg_id, lang, store, uid, note).await;
 }
 
 /// Удаление пользователя владельцем под замком ростера (выпуск пользователем
@@ -1628,6 +1643,40 @@ esac
         assert_eq!(
             apply_expiry(Some(now + day), ExpiryChange::Clear, now),
             None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn expiry_change_waits_for_roster_lock() {
+        let (_d, vpn) = vpn_stub();
+        let store = store_with_user(3);
+        assert!(store.set_user_expiry(42, Some(100)));
+        let day = 86_400;
+        {
+            // сборщик сроков держит замок — смена срока ждёт
+            let _roster = vpn.roster_lock().lock().await;
+            let pending = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                set_expiry_locked(&vpn, &store, 1, 42, ExpiryChange::Add(day), 1_000),
+            )
+            .await;
+            assert!(pending.is_err(), "без замка срок не меняется");
+            assert_eq!(store.user(42).unwrap().expires_at, Some(100));
+        }
+        assert_eq!(
+            set_expiry_locked(&vpn, &store, 1, 42, ExpiryChange::Add(day), 1_000).await,
+            Some(Some(1_000 + day))
+        );
+        assert_eq!(
+            set_expiry_locked(&vpn, &store, 1, 42, ExpiryChange::Clear, 1_000).await,
+            Some(None)
+        );
+        assert_eq!(store.user(42).unwrap().expires_at, None);
+        assert_eq!(
+            set_expiry_locked(&vpn, &store, 1, 99, ExpiryChange::Clear, 1_000).await,
+            None,
+            "нет пользователя"
         );
     }
 

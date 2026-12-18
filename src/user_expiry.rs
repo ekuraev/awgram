@@ -125,21 +125,7 @@ async fn sweep(vpn: &Vpn, store: &Store, uid: i64, now: i64) -> Option<(UserRow,
     ) {
         return None;
     }
-    let mut removed = 0;
-    for name in &names {
-        match vpn.remove(name).await {
-            // Уже нет на сервере — для учёта то же удаление.
-            Ok(()) | Err(Error::ClientNotFound(_)) => {
-                store.mark_client_removed(name, now);
-                store.log_event(now, EventKind::ClientRemove, Some(name), None, None);
-                removed += 1;
-            }
-            Err(e) => {
-                // Повтор — на следующем тике.
-                tracing::warn!(error = %e, client = %name, user = uid, "срок истёк, а конфиг не удалился");
-            }
-        }
-    }
+    let removed = remove_expired(store, uid, &names, now, |name| vpn.remove(name)).await;
     if u.expired_done || store.user_client_count(uid) > 0 {
         return None;
     }
@@ -156,6 +142,59 @@ async fn sweep(vpn: &Vpn, store: &Store, uid: i64, now: i64) -> Option<(UserRow,
         Some(&format!("user={uid} configs={removed}")),
     );
     Some((u, removed))
+}
+
+/// Удаляет конфиги `names` истёкшего пользователя по одному. Перед каждым
+/// удалением строка перечитывается и решение принимается заново: замок
+/// ростера держат и смена срока, и восстановление ставит стоп — но если
+/// что-то из этого всё же успело, оставшиеся конфиги не трогаем. Возвращает,
+/// сколько удалено.
+async fn remove_expired<'a, F, Fut>(
+    store: &Store,
+    uid: i64,
+    names: &'a [String],
+    now: i64,
+    mut remove: F,
+) -> usize
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let mut removed = 0;
+    for name in names {
+        if !still_sweep(store, uid, now) {
+            tracing::info!(
+                user = uid,
+                "срок пользователя сменился посреди удаления — остальное не трогаем"
+            );
+            break;
+        }
+        match remove(name).await {
+            // Уже нет на сервере — для учёта то же удаление.
+            Ok(()) | Err(Error::ClientNotFound(_)) => {
+                store.mark_client_removed(name, now);
+                store.log_event(now, EventKind::ClientRemove, Some(name), None, None);
+                removed += 1;
+            }
+            Err(e) => {
+                // Повтор — на следующем тике.
+                tracing::warn!(error = %e, client = %name, user = uid, "срок истёк, а конфиг не удалился");
+            }
+        }
+    }
+    removed
+}
+
+/// Можно ли всё ещё удалять конфиги пользователя: стопа нет, а по свежей
+/// строке и числу живых конфигов решение — по-прежнему `Sweep`.
+fn still_sweep(store: &Store, uid: i64, now: i64) -> bool {
+    if store.users_expiry_hold() {
+        return false;
+    }
+    let Some(u) = store.user(uid) else {
+        return false;
+    };
+    decide(&u, store.user_client_count(uid), now) == Step::Sweep
 }
 
 /// Одно сообщение пользователю и одно владельцам об истечении.
@@ -562,6 +601,33 @@ esac
         warn(&store, &n, &stale, 1, NOW).await;
         assert_eq!(n.attempts(), 0);
         assert_eq!(store.user(UID).unwrap().warn_stage, 0);
+    }
+
+    #[tokio::test]
+    async fn remove_expired_stops_when_deadline_changes_midway() {
+        let names = ["k7q-a", "k7q-b", "k7q-c"].map(String::from);
+        let store = store_with(Some(NOW - 1), &["k7q-a", "k7q-b", "k7q-c"]);
+        let calls = Mutex::new(Vec::new());
+        // после первого удаления владелец продлил срок
+        let removed = remove_expired(&store, UID, &names, NOW, |name| {
+            calls.lock().unwrap().push(name.to_string());
+            assert!(store.set_user_expiry(UID, Some(NOW + 30 * 86_400)));
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(removed, 1);
+        assert_eq!(*calls.lock().unwrap(), vec!["k7q-a".to_string()]);
+        assert_eq!(store.user_client_names(UID), vec!["k7q-b", "k7q-c"]);
+
+        // то же со стопом после восстановления
+        let store = store_with(Some(NOW - 1), &["k7q-a", "k7q-b"]);
+        let removed = remove_expired(&store, UID, &names[..2], NOW, |_| {
+            store.set_users_expiry_hold(true);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(removed, 1);
+        assert_eq!(store.user_client_count(UID), 1);
     }
 
     #[tokio::test]
