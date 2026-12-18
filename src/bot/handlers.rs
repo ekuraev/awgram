@@ -666,7 +666,8 @@ pub(crate) fn help_available(store: &Store, lang: Lang) -> bool {
 
 /// Текст главного меню группового админа: заголовок (с группой, если она
 /// известна) и объявление под ним. Единая точка для всех мест, где рисуется
-/// его домашний экран. `is_user` — есть ли у него строка в `users`.
+/// его домашний экран. Аудитория объявления учитывает, есть ли у админа
+/// строка в `users`.
 pub(crate) fn ga_home_text(
     store: &Store,
     lang: Lang,
@@ -1439,6 +1440,49 @@ fn scope_for(role: &Role, settings: &Store, uid: i64) -> Option<ListScope> {
 }
 
 /// Экран выбора группы для группового админа (общий для List/Stats/Menu/Add).
+/// Домашний экран роли (правкой `msg_id`): владельцу — главное меню, GA —
+/// его меню с объявлением (или выбор группы), пользователю — «Мои конфиги».
+/// Общий путь для «Меню» и устаревшей кнопки «Помощь».
+#[allow(clippy::too_many_arguments)]
+async fn show_home(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    settings: &Store,
+    vpn: &Vpn,
+    role: &Role,
+    uid: i64,
+) {
+    match role {
+        Role::GroupAdmin(groups) => match current_ga_group(settings, uid, groups) {
+            Some(gid) => {
+                let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
+                edit_or_send(
+                    bot,
+                    chat,
+                    msg_id,
+                    ga_home_text(settings, lang, uid, Some(&gname), now_epoch()),
+                    home_menu(role, lang, &vpn.caps().await, settings, uid),
+                )
+                .await;
+            }
+            None => show_group_select(bot, chat, msg_id, lang, settings, groups).await,
+        },
+        Role::User => users::show_my_configs(bot, chat, Some(msg_id), lang, settings, uid).await,
+        Role::Owner | Role::Denied => {
+            edit_or_send(
+                bot,
+                chat,
+                msg_id,
+                i18n::menu_title(lang, service_name(settings, lang).as_deref()),
+                menu::main_menu(lang, &vpn.caps().await),
+            )
+            .await;
+        }
+    }
+}
+
 async fn show_group_select(
     bot: &Bot,
     chat: ChatId,
@@ -3930,67 +3974,14 @@ async fn callback_handler(
     match action {
         Action::Menu => {
             dialogue.update(State::Idle).await?;
-            match &role {
-                Role::GroupAdmin(groups) => match current_ga_group(&settings, uid, groups) {
-                    Some(gid) => {
-                        let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
-                        edit_or_send(
-                            &bot,
-                            chat,
-                            msg_id,
-                            ga_home_text(&settings, lang, uid, Some(&gname), now_epoch()),
-                            home_menu(&role, lang, &vpn.caps().await, &settings, uid),
-                        )
-                        .await;
-                    }
-                    None => {
-                        show_group_select(&bot, chat, msg_id, lang, &settings, groups).await;
-                    }
-                },
-                Role::User => {
-                    users::show_my_configs(&bot, chat, Some(msg_id), lang, &settings, uid).await;
-                }
-                Role::Owner | Role::Denied => {
-                    edit_or_send(
-                        &bot,
-                        chat,
-                        msg_id,
-                        i18n::menu_title(lang, service_name(&settings, lang).as_deref()),
-                        menu::main_menu(lang, &vpn.caps().await),
-                    )
-                    .await;
-                }
-            }
+            show_home(&bot, chat, msg_id, lang, &settings, &vpn, &role, uid).await;
         }
         Action::Help => {
             let help = crate::texts::render(&settings, Slot::Help, lang, None, None, None);
             let support = crate::texts::render(&settings, Slot::Support, lang, None, None, None);
             if help.is_none() && support.is_none() {
                 // Кнопка устарела (тексты сняли): просто домашний экран.
-                // Дальше как «Меню» — повторяем её ветку через общий путь.
-                match &role {
-                    Role::User => {
-                        users::show_my_configs(&bot, chat, Some(msg_id), lang, &settings, uid)
-                            .await;
-                    }
-                    Role::GroupAdmin(groups) => match current_ga_group(&settings, uid, groups) {
-                        Some(gid) => {
-                            let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
-                            edit_or_send(
-                                &bot,
-                                chat,
-                                msg_id,
-                                ga_home_text(&settings, lang, uid, Some(&gname), now_epoch()),
-                                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
-                            )
-                            .await;
-                        }
-                        None => {
-                            show_group_select(&bot, chat, msg_id, lang, &settings, groups).await
-                        }
-                    },
-                    Role::Owner | Role::Denied => {}
-                }
+                show_home(&bot, chat, msg_id, lang, &settings, &vpn, &role, uid).await;
             } else {
                 edit_or_send(
                     &bot,

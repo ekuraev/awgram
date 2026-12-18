@@ -1357,6 +1357,23 @@ mod tests {
         assert!(!text.contains("📢"), "{text}");
     }
     #[test]
+    fn group_admin_with_user_row_sees_motd_for_matching_audience() {
+        use crate::texts::{Audience, MotdMeta, Slot};
+        let store = Store::open_in_memory();
+        store.add_user(5, "Ann", None, 1, 10);
+        let g = store.create_group("a", 0).unwrap();
+        store.add_group_admin(g, 5, 1, 0);
+        assert!(store.set_text(Slot::Motd, Lang::Ru, "Работы"));
+        for audience in [Audience::All, Audience::Users, Audience::Admins] {
+            store.set_motd_meta(&MotdMeta {
+                audience,
+                expires_at: None,
+            });
+            let (text, _) = my_screen(Lang::Ru, &store, 5, 200);
+            assert!(text.contains("📢 Работы"), "{audience:?}: {text}");
+        }
+    }
+    #[test]
     fn expired_motd_not_shown() {
         use crate::texts::{Audience, MotdMeta, Slot};
         let store = Store::open_in_memory();
