@@ -3671,6 +3671,32 @@ async fn render_clients_list(
     }
 }
 
+/// Текст на языке получателя.
+type LangText = fn(Lang) -> String;
+
+/// Кому из остальных владельцев и какую заметку о стопе сроков слать после
+/// восстановления: всем `admin_ids`, кроме восстанавливавшего (он видит её
+/// в итоге). Ни стопа, ни провала его записи — никому.
+fn restore_hold_notices(
+    admin_ids: &[i64],
+    actor: i64,
+    users_hold: bool,
+    users_hold_failed: bool,
+) -> Vec<(i64, LangText)> {
+    let text: LangText = if users_hold_failed {
+        i18n::restore_users_hold_failed
+    } else if users_hold {
+        i18n::restore_users_hold
+    } else {
+        return Vec::new();
+    };
+    admin_ids
+        .iter()
+        .filter(|&&id| id != actor)
+        .map(|&id| (id, text))
+        .collect()
+}
+
 async fn callback_handler(
     bot: Bot,
     dialogue: MyDialogue,
@@ -5266,6 +5292,18 @@ async fn callback_handler(
                         text.push('\n');
                         text.push_str(&i18n::restore_users_hold_failed(lang));
                     }
+                    // Остальные владельцы узнают о стопе отдельным сообщением
+                    // на своём языке; доставка не важна.
+                    for (owner, note) in restore_hold_notices(
+                        &cfg.admin_ids,
+                        uid,
+                        out.users_hold,
+                        out.users_hold_failed,
+                    ) {
+                        let _ = bot
+                            .send_message(ChatId(owner), note(settings.lang(owner)))
+                            .await;
+                    }
                     text
                 }
                 Err(e) => {
@@ -6136,6 +6174,28 @@ pub fn schema() -> teloxide::dispatching::UpdateHandler<Box<dyn std::error::Erro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_hold_notices_go_to_other_owners() {
+        let owners = [1, 2, 3];
+        let ids = |v: &[(i64, LangText)]| v.iter().map(|p| p.0).collect::<Vec<_>>();
+        // стоп поставлен: всем, кроме восстанавливавшего
+        let v = restore_hold_notices(&owners, 2, true, false);
+        assert_eq!(ids(&v), vec![1, 3]);
+        assert!(v
+            .iter()
+            .all(|(_, f)| f(Lang::En) == i18n::restore_users_hold(Lang::En)));
+        // стоп не записался — предупреждение о провале
+        let v = restore_hold_notices(&owners, 1, false, true);
+        assert_eq!(ids(&v), vec![2, 3]);
+        assert!(v
+            .iter()
+            .all(|(_, f)| f(Lang::Ru) == i18n::restore_users_hold_failed(Lang::Ru)));
+        // ни того ни другого — никому
+        assert!(restore_hold_notices(&owners, 1, false, false).is_empty());
+        // владелец один — некому
+        assert!(restore_hold_notices(&[1], 1, true, false).is_empty());
+    }
+
     #[test]
     fn bind_new_client_resets_stale_owner_but_recreate_keeps_it() {
         let store = Store::open_in_memory();
