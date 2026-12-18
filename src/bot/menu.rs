@@ -602,6 +602,7 @@ pub fn settings_menu(
             &i18n::btn_user_default_limit(lang, user_limit),
             "set:ulimit",
         )],
+        vec![cb(&i18n::btn_texts(lang), "tx")],
         vec![cb(&i18n::btn_back(lang), "menu")],
     ]);
     InlineKeyboardMarkup::new(rows)
@@ -3188,5 +3189,13 @@ mod tests {
         let kb = settings_menu(Lang::Ru, false, false, true, true, true, 3, LangMode::Both);
         assert!(all_callback_data(&kb).contains(&"set:ulimit".to_string()));
         assert!(label_of(&kb, "set:ulimit").unwrap().contains('3'));
+    }
+
+    #[test]
+    fn settings_menu_has_texts_button() {
+        for mode in [LangMode::Both, LangMode::En] {
+            let kb = settings_menu(Lang::Ru, false, false, true, true, true, 3, mode);
+            assert_eq!(label_of(&kb, "tx").as_deref(), Some("✏️ Тексты"));
+        }
     }
 }

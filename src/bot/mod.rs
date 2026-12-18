@@ -2,10 +2,13 @@ pub mod handlers;
 pub mod menu;
 pub mod network;
 pub mod render;
+pub mod texts;
 pub mod users;
 
 use teloxide::types::MessageId;
 
+use crate::i18n::Lang;
+use crate::texts::Slot;
 use crate::vpn::validate::{ModifyParam, RouteSelection};
 
 /// Куда применить выбранные маршруты: в создаваемого клиента (со всеми уже
@@ -179,6 +182,23 @@ pub enum State {
     AwaitingUserPick {
         prompt: MessageId,
     },
+    // --- редактор своих текстов (только владелец) ---
+    /// Ждём текст слота на языке `lang`.
+    AwaitingText {
+        slot: Slot,
+        lang: Lang,
+        prompt: MessageId,
+    },
+    /// Предпросмотр показан; `html` сохраняется только по кнопке «Сохранить».
+    ConfirmText {
+        slot: Slot,
+        lang: Lang,
+        html: String,
+    },
+    /// Срок объявления («3d», «12h»…).
+    AwaitingMotdExpiry {
+        prompt: MessageId,
+    },
 }
 
 #[cfg(test)]
@@ -244,6 +264,24 @@ mod tests {
         let _ = State::AwaitingUserExpiry { uid: 1, prompt: p };
         let _ = State::AwaitingUserDefaultLimit { prompt: p };
         let _ = State::AwaitingUserPick { prompt: p };
+    }
+
+    #[test]
+    fn text_states_exist() {
+        use crate::i18n::Lang;
+        use crate::texts::Slot;
+        let p = MessageId(1);
+        let _ = State::AwaitingText {
+            slot: Slot::Help,
+            lang: Lang::En,
+            prompt: p,
+        };
+        let _ = State::ConfirmText {
+            slot: Slot::Help,
+            lang: Lang::Ru,
+            html: "x".into(),
+        };
+        let _ = State::AwaitingMotdExpiry { prompt: p };
     }
 
     #[test]

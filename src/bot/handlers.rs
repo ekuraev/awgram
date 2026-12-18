@@ -11,6 +11,7 @@ use crate::auth::{resolve_role, Role};
 use crate::bot::menu;
 use crate::bot::network::{self, LongOpGuard};
 use crate::bot::render::{self, format_client_card, format_stats};
+use crate::bot::texts as editor;
 use crate::bot::users;
 use crate::bot::State;
 use crate::config::Config;
@@ -174,6 +175,19 @@ pub enum Action {
     /// (id пользователя, имя конфига)
     AssignTo(i64, String),
     Unassign(String),
+    // --- Редактор своих текстов: только владелец ---
+    Texts,
+    TextSlot(Slot),
+    TextEdit(Slot, Lang),
+    TextSave,
+    TextRedo,
+    TextCancel,
+    TextPreview(Slot, Lang),
+    TextAskReset(Slot),
+    TextReset(Slot),
+    MotdAudience,
+    MotdAskExpiry,
+    MotdClearExpiry,
     Unknown,
 }
 
@@ -229,8 +243,12 @@ fn parse_callback(data: &str) -> Action {
         "u:invrev" => Action::UserInviteRevoke,
         "u:resume" => Action::UsersExpiryResume,
         "set:ulimit" => Action::SetUserLimitAsk,
+        "tx" => Action::Texts,
         _ => {
-            if let Some(v) = data.strip_prefix("net:port:go:") {
+            if let Some(v) = data.strip_prefix("tx:") {
+                // Редактор текстов: точные строки и префиксы разбирает сам модуль.
+                editor::parse_tx(v).unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("net:port:go:") {
                 // Значение из callback проверяется как ввод: подделанный порт
                 // не доходит до инсталлера. «Не текущий» решает сам скрипт
                 // при запуске (`changed:false`).
@@ -1342,7 +1360,20 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
         | SetUserLimitAsk
         | AssignAsk(_)
         | AssignTo(_, _)
-        | Unassign(_) => role.is_owner(),
+        | Unassign(_)
+        // Редактор своих текстов; текстовые шаги проверяют роль заново.
+        | Texts
+        | TextSlot(_)
+        | TextEdit(_, _)
+        | TextSave
+        | TextRedo
+        | TextCancel
+        | TextPreview(_, _)
+        | TextAskReset(_)
+        | TextReset(_)
+        | MotdAudience
+        | MotdAskExpiry
+        | MotdClearExpiry => role.is_owner(),
     }
 }
 
@@ -1886,6 +1917,17 @@ async fn message_handler(
             .await?;
         return Ok(());
     }
+    // Команда посреди редактора текстов — выход из диалога: дальше как /start.
+    let state = match state {
+        State::AwaitingText { .. }
+        | State::ConfirmText { .. }
+        | State::AwaitingMotdExpiry { .. }
+            if editor::classify_input(msg.text()) == editor::Input::Leave =>
+        {
+            State::Idle
+        }
+        s => s,
+    };
     match state {
         // Команда посреди ввода метки — выход из диалога на экран конфигов,
         // а не попытка сделать из «/start» метку.
@@ -2006,6 +2048,34 @@ async fn message_handler(
                     .await;
                 }
             }
+        }
+        State::AwaitingText {
+            slot,
+            lang: l,
+            prompt,
+        } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            let name = msg
+                .from
+                .as_ref()
+                .map(|f| f.first_name.clone())
+                .unwrap_or_default();
+            let next =
+                editor::text_input(&bot, &msg, lang, &settings, slot, l, prompt, &name).await;
+            dialogue.update(next).await?;
+        }
+        State::AwaitingMotdExpiry { prompt } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            let next =
+                editor::motd_expiry_input(&bot, msg.chat.id, prompt, lang, &settings, msg.text())
+                    .await;
+            dialogue.update(next).await?;
         }
         // Текст во время выбора людей («Отмена» или что угодно ещё) — выход
         // из выбора: клавиатура убирается, владелец возвращается в список.
@@ -4796,6 +4866,9 @@ async fn callback_handler(
             dialogue.exit().await?;
         }
         Action::Settings => {
+            // Сюда ведёт «Назад» из редактора текстов — брошенный ввод не
+            // должен съесть следующее сообщение.
+            dialogue.update(State::Idle).await?;
             show_settings(&bot, chat, msg_id, lang, &settings).await;
         }
         Action::Modify(name) => {
@@ -6336,6 +6409,60 @@ async fn callback_handler(
                 edit_or_send(&bot, chat, msg_id, i18n::assign_refused(lang), card).await;
             }
         }
+        // Редактор своих текстов. Переходы сбрасывают брошенный ввод; шаги,
+        // которым нужен диалог, берут его состояние до сброса.
+        Action::Texts => {
+            dialogue.update(State::Idle).await?;
+            editor::show_list(&bot, chat, msg_id, lang, &settings).await;
+        }
+        Action::TextSlot(slot) => {
+            dialogue.update(State::Idle).await?;
+            editor::show_card(&bot, chat, msg_id, lang, &settings, slot).await;
+        }
+        Action::TextEdit(slot, l) => {
+            let next = editor::ask_text(&bot, chat, msg_id, lang, &settings, slot, l).await;
+            dialogue.update(next).await?;
+        }
+        Action::TextSave => {
+            let state = dialogue.get().await?.unwrap_or_default();
+            dialogue.update(State::Idle).await?;
+            editor::save(&bot, chat, msg_id, lang, &settings, uid, state).await;
+        }
+        Action::TextRedo => {
+            let state = dialogue.get().await?.unwrap_or_default();
+            let next = editor::redo(&bot, chat, msg_id, lang, &settings, state).await;
+            dialogue.update(next).await?;
+        }
+        Action::TextCancel => {
+            let state = dialogue.get().await?.unwrap_or_default();
+            dialogue.update(State::Idle).await?;
+            editor::cancel(&bot, chat, msg_id, lang, &settings, state).await;
+        }
+        Action::TextPreview(slot, l) => {
+            dialogue.update(State::Idle).await?;
+            let name = q.from.first_name.clone();
+            editor::preview(&bot, chat, msg_id, lang, &settings, slot, l, &name).await;
+        }
+        Action::TextAskReset(slot) => {
+            dialogue.update(State::Idle).await?;
+            editor::ask_reset(&bot, chat, msg_id, lang, slot).await;
+        }
+        Action::TextReset(slot) => {
+            dialogue.update(State::Idle).await?;
+            editor::reset(&bot, chat, msg_id, lang, &settings, uid, slot).await;
+        }
+        Action::MotdAudience => {
+            dialogue.update(State::Idle).await?;
+            editor::cycle_audience(&bot, chat, msg_id, lang, &settings).await;
+        }
+        Action::MotdAskExpiry => {
+            let next = editor::ask_motd_expiry(&bot, chat, msg_id, lang).await;
+            dialogue.update(next).await?;
+        }
+        Action::MotdClearExpiry => {
+            dialogue.update(State::Idle).await?;
+            editor::clear_motd_expiry(&bot, chat, msg_id, lang, &settings).await;
+        }
         Action::Unknown => {
             edit_or_send(
                 &bot,
@@ -7448,6 +7575,18 @@ mod tests {
             NetExitAsk,
             NetExitOffAsk,
             NetExitRun(None),
+            Texts,
+            TextSlot(Slot::Help),
+            TextEdit(Slot::Help, crate::i18n::Lang::Ru),
+            TextSave,
+            TextRedo,
+            TextCancel,
+            TextPreview(Slot::Help, crate::i18n::Lang::En),
+            TextAskReset(Slot::Help),
+            TextReset(Slot::Help),
+            MotdAudience,
+            MotdAskExpiry,
+            MotdClearExpiry,
             Unknown,
         ];
 
@@ -7575,6 +7714,10 @@ mod tests {
                 | UserDeleteAllAsk(_)
                 | UserDeleteAllYes(_) => {}
                 UserExpiryAdd(_, _) | AssignTo(_, _) => {}
+                Texts | TextSave | TextRedo | TextCancel | MotdAudience | MotdAskExpiry
+                | MotdClearExpiry => {}
+                TextSlot(_) | TextAskReset(_) | TextReset(_) => {}
+                TextEdit(_, _) | TextPreview(_, _) => {}
                 Unknown => {}
             }
         }
@@ -7800,6 +7943,18 @@ mod tests {
             (Action::AssignAsk("mine".into()), true, false),
             (Action::AssignTo(7, "mine".into()), true, false),
             (Action::Unassign("mine".into()), true, false),
+            (Action::Texts, true, false),
+            (Action::TextSlot(Slot::Motd), true, false),
+            (Action::TextEdit(Slot::Help, Lang::En), true, false),
+            (Action::TextSave, true, false),
+            (Action::TextRedo, true, false),
+            (Action::TextCancel, true, false),
+            (Action::TextPreview(Slot::Welcome, Lang::Ru), true, false),
+            (Action::TextAskReset(Slot::Denied), true, false),
+            (Action::TextReset(Slot::Denied), true, false),
+            (Action::MotdAudience, true, false),
+            (Action::MotdAskExpiry, true, false),
+            (Action::MotdClearExpiry, true, false),
             (Action::NetExitOffAsk, true, false),
             (Action::NetExitRun(None), true, false),
             (
@@ -8233,6 +8388,76 @@ mod tests {
             "net:xyz",
         ] {
             assert_eq!(parse_callback(bad), Action::Unknown, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_callback_texts() {
+        assert_eq!(parse_callback("tx"), Action::Texts);
+        assert_eq!(parse_callback("tx:s:motd"), Action::TextSlot(Slot::Motd));
+        assert_eq!(
+            parse_callback("tx:e:help:en"),
+            Action::TextEdit(Slot::Help, Lang::En)
+        );
+        assert_eq!(
+            parse_callback("tx:e:config_note:ru"),
+            Action::TextEdit(Slot::ConfigNote, Lang::Ru)
+        );
+        assert_eq!(
+            parse_callback("tx:p:welcome:ru"),
+            Action::TextPreview(Slot::Welcome, Lang::Ru)
+        );
+        assert_eq!(parse_callback("tx:save"), Action::TextSave);
+        assert_eq!(parse_callback("tx:redo"), Action::TextRedo);
+        assert_eq!(parse_callback("tx:cancel"), Action::TextCancel);
+        assert_eq!(
+            parse_callback("tx:ar:denied"),
+            Action::TextAskReset(Slot::Denied)
+        );
+        assert_eq!(
+            parse_callback("tx:r:denied"),
+            Action::TextReset(Slot::Denied)
+        );
+        assert_eq!(parse_callback("tx:aud"), Action::MotdAudience);
+        // Точные строки — раньше префиксов: tx:expclr не становится tx:exp.
+        assert_eq!(parse_callback("tx:exp"), Action::MotdAskExpiry);
+        assert_eq!(parse_callback("tx:expclr"), Action::MotdClearExpiry);
+        // Неизвестное — как прочие неизвестные callback.
+        for bad in [
+            "tx:e:nope:en",
+            "tx:e:help:de",
+            "tx:e:help",
+            "tx:s:",
+            "tx:p:help:en:x",
+            "tx:zzz",
+            "tx:",
+        ] {
+            assert_eq!(parse_callback(bad), Action::Unknown, "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_editor_actions_owner_only() {
+        let store = Store::open_in_memory();
+        let actions = [
+            Action::Texts,
+            Action::TextSlot(Slot::Help),
+            Action::TextEdit(Slot::Help, Lang::Ru),
+            Action::TextSave,
+            Action::TextRedo,
+            Action::TextCancel,
+            Action::TextPreview(Slot::Help, Lang::Ru),
+            Action::TextAskReset(Slot::Help),
+            Action::TextReset(Slot::Help),
+            Action::MotdAudience,
+            Action::MotdAskExpiry,
+            Action::MotdClearExpiry,
+        ];
+        for a in &actions {
+            assert!(authorize(a, &Role::Owner, &store, 1), "owner: {a:?}");
+            for role in [Role::GroupAdmin(vec![1]), Role::User, Role::Denied] {
+                assert!(!authorize(a, &role, &store, 5), "{role:?}: {a:?}");
+            }
         }
     }
 }

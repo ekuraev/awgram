@@ -1,0 +1,964 @@
+//! Редактор своих текстов владельца: список слотов, карточка слота, ввод
+//! с предпросмотром, сброс и параметры объявления. Проверка и подстановки —
+//! в `crate::texts`; диспатч кнопок и сообщений — в `handlers`.
+
+use teloxide::prelude::*;
+use teloxide::types::{
+    InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, MessageId, ParseMode,
+};
+use teloxide::utils::render::Renderer;
+
+use crate::bot::handlers::{edit_or_send, now_epoch, Action};
+use crate::bot::State;
+use crate::i18n::{self, html_escape, lang_code, parse_lang, Lang};
+use crate::store::{EventKind, Store};
+use crate::texts::{self, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE};
+
+/// Сколько видимых символов текста показывает карточка на язык.
+const CARD_EXCERPT: usize = 200;
+/// Сколько символов значения простого слота показывает строка списка.
+const SUMMARY_VALUE: usize = 40;
+/// Примерная дата в предпросмотре — через столько дней от сейчас.
+const PREVIEW_DAYS: i64 = 30;
+
+fn cb(text: &str, data: &str) -> InlineKeyboardButton {
+    InlineKeyboardButton::callback(text.to_string(), data.to_string())
+}
+
+fn other(l: Lang) -> Lang {
+    match l {
+        Lang::Ru => Lang::En,
+        Lang::En => Lang::Ru,
+    }
+}
+
+/// Языки, которые редактор показывает в режиме `mode`.
+fn langs(mode: LangMode) -> Vec<Lang> {
+    match mode.forced() {
+        Some(l) => vec![l],
+        None => vec![Lang::Ru, Lang::En],
+    }
+}
+
+/// `href` из рендера Telegram идёт без экранирования: `&` в адресе экранируем,
+/// иначе проверка отвергла бы обычную ссылку с параметрами.
+fn escape_hrefs(html: &str) -> String {
+    const OPEN: &str = "<a href=\"";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&rest[..i + OPEN.len()]);
+        rest = &rest[i + OPEN.len()..];
+        let end = rest.find("\">").unwrap_or(rest.len());
+        out.push_str(&rest[..end].replace('&', "&amp;"));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Оформленное сообщение → HTML слота (или причина отказа).
+pub fn message_to_html(
+    slot: Slot,
+    text: &str,
+    entities: &[MessageEntity],
+) -> Result<String, TextError> {
+    let html = Renderer::new(text, entities).as_html();
+    texts::normalize(slot, &escape_hrefs(&html))
+}
+
+/// Сообщение об отказе: что не так с текстом.
+pub fn error_text(lang: Lang, e: &TextError) -> String {
+    i18n::text_rejected(lang, &i18n::text_error_reason(lang, e))
+}
+
+/// Что делать с сообщением владельца в ожидании текста.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input<'a> {
+    /// Текста нет (фото, стикер, файл) — спросить снова, диалог не меняется.
+    Reask,
+    /// Команда — выход из диалога.
+    Leave,
+    Text(&'a str),
+}
+
+pub fn classify_input(text: Option<&str>) -> Input<'_> {
+    match text {
+        None => Input::Reask,
+        Some(t) if t.starts_with('/') => Input::Leave,
+        Some(t) => Input::Text(t),
+    }
+}
+
+/// Срок объявления из ввода («3d») — момент окончания, или `None`.
+pub fn motd_expiry_from(input: &str, now: i64) -> Option<i64> {
+    crate::vpn::validate::expiry_to_secs(input.trim())
+        .ok()
+        .map(|secs| now.saturating_add(secs))
+}
+
+/// Видимый текст сохранённого HTML: без тегов, сущности раскрыты.
+/// Сохранённое прошло проверку, поэтому каждый `<` начинает тег.
+fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    texts::unescape(&out)
+}
+
+/// Отрывок для показа: короткий текст — как есть, с оформлением; длинный —
+/// первые `max` видимых символов простым экранированным текстом (так обрезка
+/// не попадает внутрь тега или сущности).
+fn excerpt(html: &str, max: usize) -> String {
+    let plain = plain_text(html);
+    if plain.chars().count() <= max {
+        return html.to_string();
+    }
+    let cut: String = plain.chars().take(max).collect();
+    format!("{}…", html_escape(&cut))
+}
+
+/// Подстановки слота строкой: `{name} {service}`.
+fn tokens(slot: Slot) -> String {
+    slot.vars()
+        .iter()
+        .map(|v| v.token())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Строка списка слотов.
+pub fn slot_summary(store: &Store, slot: Slot, mode: LangMode, lang: Lang, now: i64) -> String {
+    let ru = store.text(slot, Lang::Ru);
+    let en = store.text(slot, Lang::En);
+    let title = i18n::slot_title(lang, slot);
+    let state = if slot.plain() {
+        let want = mode.forced().unwrap_or(lang);
+        match texts::pick(want, ru.as_deref(), en.as_deref()) {
+            Some((v, _)) => {
+                let v = texts::unescape(v);
+                let mut short: String = v.chars().take(SUMMARY_VALUE).collect();
+                if v.chars().count() > SUMMARY_VALUE {
+                    short.push('…');
+                }
+                html_escape(&short)
+            }
+            None => i18n::text_unset(lang),
+        }
+    } else {
+        let set: Vec<&str> = [(Lang::Ru, &ru), (Lang::En, &en)]
+            .into_iter()
+            .filter(|(_, t)| t.is_some())
+            .map(|(l, _)| lang_code(l))
+            .collect();
+        if set.is_empty() {
+            i18n::text_unset(lang)
+        } else {
+            let mut parts = vec![set.join(", ")];
+            if slot == Slot::Motd {
+                let meta = store.motd_meta();
+                if meta.expires_at.is_some() {
+                    parts.push(i18n::motd_expiry_label(lang, meta.expires_at, now));
+                }
+                parts.push(format!(
+                    "👥 {}",
+                    i18n::motd_audience_label(lang, meta.audience)
+                ));
+            }
+            parts.join(" · ")
+        }
+    };
+    format!("{title} — {state}")
+}
+
+/// Текст карточки слота.
+pub fn slot_card(store: &Store, slot: Slot, mode: LangMode, lang: Lang, now: i64) -> String {
+    let mut head = vec![
+        format!("<b>{}</b>", i18n::slot_title(lang, slot)),
+        i18n::slot_about(lang, slot),
+        i18n::text_limit(lang, slot.limit()),
+    ];
+    if !slot.vars().is_empty() {
+        head.push(i18n::text_placeholders(lang, &tokens(slot)));
+    }
+    if slot == Slot::Motd {
+        let meta = store.motd_meta();
+        head.push(i18n::motd_card_meta(
+            lang,
+            meta.audience,
+            &i18n::motd_expiry_label(lang, meta.expires_at, now),
+        ));
+    }
+    let forced = mode.forced().is_some();
+    let rows: Vec<String> = langs(mode)
+        .into_iter()
+        .map(|l| {
+            let code = lang_code(l);
+            match (store.text(slot, l), store.text(slot, other(l))) {
+                (Some(t), _) => format!("{code}: {}", excerpt(&t, CARD_EXCERPT)),
+                // Один язык, а задан только скрытый: люди видят его — покажем.
+                (None, Some(o)) if forced => format!(
+                    "{code}: {}\n{}",
+                    i18n::text_lang_unset(lang, Some(other(l))),
+                    excerpt(&o, CARD_EXCERPT)
+                ),
+                (None, Some(_)) => {
+                    format!("{code}: {}", i18n::text_lang_unset(lang, Some(other(l))))
+                }
+                (None, None) => format!("{code}: {}", i18n::text_lang_unset(lang, None)),
+            }
+        })
+        .collect();
+    format!("{}\n\n{}", head.join("\n"), rows.join("\n"))
+}
+
+/// Предпросмотр: текст так, как его увидит получатель, с примерными значениями
+/// (имя владельца, лимит по умолчанию, дата через 30 дней).
+pub fn preview_text(
+    store: &Store,
+    slot: Slot,
+    html: &str,
+    lang: Lang,
+    owner_name: &str,
+    default_limit: i64,
+    now: i64,
+) -> String {
+    // Название и поддержка — как у получателя с этим языком; простые слоты
+    // хранятся экранированными, а `fill` экранирует значения сам.
+    let service = texts::render(store, Slot::ServiceName, lang, None, None, None)
+        .map(|s| texts::unescape(&s))
+        .unwrap_or_else(|| DEFAULT_SERVICE.to_string());
+    let support = texts::render(store, Slot::Support, lang, None, None, None)
+        .map(|s| texts::unescape(&s))
+        .unwrap_or_default();
+    let date = i18n::fmt_date(now + PREVIEW_DAYS * 86_400);
+    let vars = Vars {
+        service: &service,
+        support: &support,
+        name: Some(owner_name),
+        limit: Some(default_limit),
+        date: Some(&date),
+    };
+    texts::fill(slot, html, &vars)
+}
+
+/// Сообщение предпросмотра: подпись на языке владельца и сам текст.
+fn preview_message(lang: Lang, l: Lang, body: &str) -> String {
+    format!("{}\n\n{body}", i18n::text_preview_header(lang, l))
+}
+
+/// Клавиатура списка слотов.
+pub fn list_menu(lang: Lang) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Slot::ALL
+        .chunks(2)
+        .map(|pair| {
+            pair.iter()
+                .map(|s| cb(&i18n::slot_title(lang, *s), &format!("tx:s:{}", s.key())))
+                .collect()
+        })
+        .collect();
+    rows.push(vec![cb(&i18n::btn_text_back(lang), "settings")]);
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Ряды параметров объявления на его карточке.
+fn motd_rows(store: &Store, lang: Lang) -> Vec<Vec<InlineKeyboardButton>> {
+    let meta = store.motd_meta();
+    let mut expiry = vec![cb(&i18n::btn_motd_expiry(lang), "tx:exp")];
+    if meta.expires_at.is_some() {
+        expiry.push(cb(&i18n::btn_motd_expiry_clear(lang), "tx:expclr"));
+    }
+    vec![
+        vec![cb(&i18n::btn_motd_audience(lang, meta.audience), "tx:aud")],
+        expiry,
+    ]
+}
+
+/// Клавиатура карточки слота.
+pub fn card_menu(store: &Store, slot: Slot, mode: LangMode, lang: Lang) -> InlineKeyboardMarkup {
+    let key = slot.key();
+    let ru = store.text(slot, Lang::Ru);
+    let en = store.text(slot, Lang::En);
+    let shown = langs(mode);
+    let mut rows = vec![shown
+        .iter()
+        .map(|l| {
+            cb(
+                &i18n::btn_text_edit(lang, *l),
+                &format!("tx:e:{key}:{}", lang_code(*l)),
+            )
+        })
+        .collect::<Vec<_>>()];
+    // Предпросмотр — где есть что показать (с правилом пустого языка).
+    let previews: Vec<_> = shown
+        .iter()
+        .filter(|l| texts::pick(**l, ru.as_deref(), en.as_deref()).is_some())
+        .map(|l| {
+            cb(
+                &i18n::btn_text_preview(lang, *l),
+                &format!("tx:p:{key}:{}", lang_code(*l)),
+            )
+        })
+        .collect();
+    if !previews.is_empty() {
+        rows.push(previews);
+    }
+    if slot == Slot::Motd {
+        rows.extend(motd_rows(store, lang));
+    }
+    let mut last = Vec::new();
+    let resettable = ru.is_some()
+        || en.is_some()
+        || (slot == Slot::Motd && store.motd_meta() != texts::MotdMeta::default());
+    if resettable {
+        last.push(cb(&i18n::btn_text_reset(lang), &format!("tx:ar:{key}")));
+    }
+    last.push(cb(&i18n::btn_text_back(lang), "tx"));
+    rows.push(last);
+    InlineKeyboardMarkup::new(rows)
+}
+
+fn cancel_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_text_cancel(lang), "tx:cancel")]])
+}
+
+fn confirm_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            cb(&i18n::btn_text_save(lang), "tx:save"),
+            cb(&i18n::btn_text_redo(lang), "tx:redo"),
+        ],
+        vec![cb(&i18n::btn_text_cancel(lang), "tx:cancel")],
+    ])
+}
+
+/// Разбор `tx:…` после префикса; неизвестное — `None`.
+pub fn parse_tx(rest: &str) -> Option<Action> {
+    match rest {
+        "save" => return Some(Action::TextSave),
+        "redo" => return Some(Action::TextRedo),
+        "cancel" => return Some(Action::TextCancel),
+        "aud" => return Some(Action::MotdAudience),
+        "exp" => return Some(Action::MotdAskExpiry),
+        "expclr" => return Some(Action::MotdClearExpiry),
+        _ => {}
+    }
+    let (kind, arg) = rest.split_once(':')?;
+    let slot_lang = |arg: &str| {
+        let (k, l) = arg.split_once(':')?;
+        Some((Slot::from_key(k)?, parse_lang(l)?))
+    };
+    match kind {
+        "s" => Slot::from_key(arg).map(Action::TextSlot),
+        "ar" => Slot::from_key(arg).map(Action::TextAskReset),
+        "r" => Slot::from_key(arg).map(Action::TextReset),
+        "e" => slot_lang(arg).map(|(s, l)| Action::TextEdit(s, l)),
+        "p" => slot_lang(arg).map(|(s, l)| Action::TextPreview(s, l)),
+        _ => None,
+    }
+}
+
+// --- экраны (Telegram) ---
+
+pub async fn show_list(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
+    let mode = store.lang_mode();
+    let now = now_epoch();
+    let lines: Vec<String> = Slot::ALL
+        .into_iter()
+        .map(|s| slot_summary(store, s, mode, lang, now))
+        .collect();
+    let text = format!("{}\n\n{}", i18n::texts_title(lang, mode), lines.join("\n"));
+    edit_or_send(bot, chat, msg_id, text, list_menu(lang)).await;
+}
+
+pub async fn show_card(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+) {
+    let mode = store.lang_mode();
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        slot_card(store, slot, mode, lang, now_epoch()),
+        card_menu(store, slot, mode, lang),
+    )
+    .await;
+}
+
+/// Язык `l` скрыт режимом одного языка (кнопка устарела).
+fn hidden(store: &Store, l: Lang) -> bool {
+    store.lang_mode().forced().is_some_and(|f| f != l)
+}
+
+fn prompt_text(lang: Lang, slot: Slot, l: Lang) -> String {
+    i18n::text_prompt(
+        lang,
+        &i18n::slot_title(lang, slot),
+        l,
+        slot.limit(),
+        &tokens(slot),
+        slot.plain(),
+    )
+}
+
+/// «✏️ ru»: просим текст. Скрытый режимом язык — просто карточка заново.
+pub async fn ask_text(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+    l: Lang,
+) -> State {
+    if hidden(store, l) {
+        show_card(bot, chat, msg_id, lang, store, slot).await;
+        return State::Idle;
+    }
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        prompt_text(lang, slot, l),
+        cancel_menu(lang),
+    )
+    .await;
+    State::AwaitingText {
+        slot,
+        lang: l,
+        prompt: msg_id,
+    }
+}
+
+/// Сообщение владельца в ожидании текста: проверка и предпросмотр.
+/// Возвращает следующее состояние диалога.
+#[allow(clippy::too_many_arguments)]
+pub async fn text_input(
+    bot: &Bot,
+    msg: &Message,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+    l: Lang,
+    prompt: MessageId,
+    owner_name: &str,
+) -> State {
+    let chat = msg.chat.id;
+    let waiting = State::AwaitingText {
+        slot,
+        lang: l,
+        prompt,
+    };
+    let ask_again = |notice: String| {
+        let text = format!("{notice}\n\n{}", prompt_text(lang, slot, l));
+        async move { edit_or_send(bot, chat, prompt, text, cancel_menu(lang)).await }
+    };
+    let text = match classify_input(msg.text()) {
+        Input::Text(t) => t,
+        Input::Leave => return State::Idle,
+        Input::Reask => {
+            ask_again(i18n::text_need_text(lang)).await;
+            return waiting;
+        }
+    };
+    let html = match message_to_html(slot, text, msg.entities().unwrap_or(&[])) {
+        Ok(h) => h,
+        Err(e) => {
+            ask_again(error_text(lang, &e)).await;
+            return waiting;
+        }
+    };
+    let preview = preview_text(
+        store,
+        slot,
+        &html,
+        l,
+        owner_name,
+        store.user_max_default(),
+        now_epoch(),
+    );
+    let sent = bot
+        .send_message(chat, preview_message(lang, l, &preview))
+        .parse_mode(ParseMode::Html)
+        .reply_markup(confirm_menu(lang))
+        .await;
+    match sent {
+        Ok(_) => {
+            // Живая клавиатура теперь у предпросмотра — у вопроса её снимаем.
+            let _ = bot
+                .edit_message_reply_markup(chat, prompt)
+                .reply_markup(InlineKeyboardMarkup::default())
+                .await;
+            State::ConfirmText {
+                slot,
+                lang: l,
+                html,
+            }
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "предпросмотр текста не принят Telegram");
+            ask_again(i18n::text_preview_failed(lang)).await;
+            waiting
+        }
+    }
+}
+
+/// «✅ Сохранить»: пишет текст из предпросмотра и возвращает к карточке.
+pub async fn save(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+    state: State,
+) {
+    let State::ConfirmText {
+        slot,
+        lang: l,
+        html,
+    } = state
+    else {
+        show_list(bot, chat, msg_id, lang, store).await;
+        return;
+    };
+    if !store.set_text(slot, l, &html) {
+        let mode = store.lang_mode();
+        let text = format!(
+            "{}\n\n{}",
+            i18n::text_save_failed(lang),
+            slot_card(store, slot, mode, lang, now_epoch())
+        );
+        edit_or_send(bot, chat, msg_id, text, card_menu(store, slot, mode, lang)).await;
+        return;
+    }
+    store.log_event(
+        now_epoch(),
+        EventKind::TextSet,
+        None,
+        Some(uid),
+        Some(&format!("{}:{}", slot.key(), lang_code(l))),
+    );
+    show_card(bot, chat, msg_id, lang, store, slot).await;
+}
+
+/// «✏️ Заново»: предпросмотр снова становится вопросом.
+pub async fn redo(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    state: State,
+) -> State {
+    let State::ConfirmText { slot, lang: l, .. } = state else {
+        show_list(bot, chat, msg_id, lang, store).await;
+        return State::Idle;
+    };
+    ask_text(bot, chat, msg_id, lang, store, slot, l).await
+}
+
+/// «Отмена» ввода или предпросмотра: карточка слота (или список, если
+/// диалог уже закрыт).
+pub async fn cancel(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    state: State,
+) {
+    match state {
+        State::AwaitingText { slot, .. } | State::ConfirmText { slot, .. } => {
+            show_card(bot, chat, msg_id, lang, store, slot).await
+        }
+        State::AwaitingMotdExpiry { .. } => {
+            show_card(bot, chat, msg_id, lang, store, Slot::Motd).await
+        }
+        _ => show_list(bot, chat, msg_id, lang, store).await,
+    }
+}
+
+/// «👁 Предпросмотр»: сохранённый текст отдельным сообщением.
+#[allow(clippy::too_many_arguments)]
+pub async fn preview(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+    l: Lang,
+    owner_name: &str,
+) {
+    let ru = store.text(slot, Lang::Ru);
+    let en = store.text(slot, Lang::En);
+    let html = match texts::pick(l, ru.as_deref(), en.as_deref()) {
+        Some((h, _)) if !hidden(store, l) => h,
+        // Скрытый язык или пусто — кнопка устарела: карточка заново.
+        _ => {
+            show_card(bot, chat, msg_id, lang, store, slot).await;
+            return;
+        }
+    };
+    let text = preview_text(
+        store,
+        slot,
+        html,
+        l,
+        owner_name,
+        store.user_max_default(),
+        now_epoch(),
+    );
+    if let Err(e) = bot
+        .send_message(chat, preview_message(lang, l, &text))
+        .parse_mode(ParseMode::Html)
+        .await
+    {
+        tracing::debug!(error = %e, "предпросмотр текста не принят Telegram");
+        let _ = bot
+            .send_message(chat, i18n::text_preview_failed(lang))
+            .await;
+    }
+}
+
+pub async fn ask_reset(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, slot: Slot) {
+    let key = slot.key();
+    let kb = InlineKeyboardMarkup::new(vec![vec![
+        cb(&i18n::btn_text_reset_yes(lang), &format!("tx:r:{key}")),
+        cb(&i18n::btn_text_back(lang), &format!("tx:s:{key}")),
+    ]]);
+    let text = i18n::confirm_text_reset(lang, &i18n::slot_title(lang, slot), slot == Slot::Motd);
+    edit_or_send(bot, chat, msg_id, text, kb).await;
+}
+
+/// Сброс слота на обоих языках (у объявления — и его параметров).
+pub async fn reset(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+    slot: Slot,
+) {
+    if store.clear_text(slot) {
+        store.log_event(
+            now_epoch(),
+            EventKind::TextClear,
+            None,
+            Some(uid),
+            Some(slot.key()),
+        );
+    }
+    show_card(bot, chat, msg_id, lang, store, slot).await;
+}
+
+/// «👥 Аудитория»: следующая по кругу.
+pub async fn cycle_audience(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
+    let mut meta = store.motd_meta();
+    meta.audience = meta.audience.next();
+    store.set_motd_meta(&meta);
+    show_card(bot, chat, msg_id, lang, store, Slot::Motd).await;
+}
+
+/// «⏱ Срок»: просим срок объявления.
+pub async fn ask_motd_expiry(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang) -> State {
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        i18n::ask_motd_expiry(lang),
+        cancel_menu(lang),
+    )
+    .await;
+    State::AwaitingMotdExpiry { prompt: msg_id }
+}
+
+/// Ответ на вопрос о сроке объявления. Неверный ввод — спрашиваем снова.
+pub async fn motd_expiry_input(
+    bot: &Bot,
+    chat: ChatId,
+    prompt: MessageId,
+    lang: Lang,
+    store: &Store,
+    text: Option<&str>,
+) -> State {
+    match text.and_then(|t| motd_expiry_from(t, now_epoch())) {
+        Some(at) => {
+            let mut meta = store.motd_meta();
+            meta.expires_at = Some(at);
+            store.set_motd_meta(&meta);
+            show_card(bot, chat, prompt, lang, store, Slot::Motd).await;
+            State::Idle
+        }
+        None => {
+            let text = format!(
+                "{}\n\n{}",
+                i18n::bad_expiry(lang),
+                i18n::ask_motd_expiry(lang)
+            );
+            edit_or_send(bot, chat, prompt, text, cancel_menu(lang)).await;
+            State::AwaitingMotdExpiry { prompt }
+        }
+    }
+}
+
+/// «✖️ Снять срок»: объявление снова бессрочное.
+pub async fn clear_motd_expiry(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+) {
+    let mut meta = store.motd_meta();
+    meta.expires_at = None;
+    store.set_motd_meta(&meta);
+    show_card(bot, chat, msg_id, lang, store, Slot::Motd).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::fmt_date;
+    use crate::texts::{Audience, MotdMeta};
+
+    fn store() -> Store {
+        Store::open_in_memory()
+    }
+
+    #[test]
+    fn message_to_html_renders_entities() {
+        let e = [MessageEntity::bold(3, 4)];
+        assert_eq!(
+            message_to_html(Slot::Help, "Hi bold", &e).as_deref(),
+            Ok("Hi <b>bold</b>")
+        );
+    }
+
+    #[test]
+    fn message_to_html_escapes_text_and_link_ampersand() {
+        let url = reqwest::Url::parse("https://x.io/?a=1&b=2").unwrap();
+        let e = [MessageEntity::text_link(url, 6, 4)];
+        assert_eq!(
+            message_to_html(Slot::Help, "a < b link", &e).as_deref(),
+            Ok("a &lt; b <a href=\"https://x.io/?a=1&amp;b=2\">link</a>")
+        );
+    }
+
+    #[test]
+    fn message_to_html_plain_slot_drops_formatting() {
+        let e = [MessageEntity::bold(0, 4)];
+        assert_eq!(
+            message_to_html(Slot::ServiceName, "Nord VPN", &e).as_deref(),
+            Ok("Nord VPN")
+        );
+    }
+
+    #[test]
+    fn message_to_html_reports_too_long() {
+        assert_eq!(
+            message_to_html(Slot::Motd, &"x".repeat(601), &[]),
+            Err(TextError::TooLong {
+                len: 601,
+                limit: 600
+            })
+        );
+    }
+
+    #[test]
+    fn error_text_names_reason() {
+        let t = error_text(Lang::Ru, &TextError::TooLong { len: 9, limit: 5 });
+        assert!(t.contains('9') && t.contains('5'), "{t}");
+    }
+
+    #[test]
+    fn text_input_rejects_non_text() {
+        // Нет текста — спрашиваем снова, диалог остаётся.
+        assert_eq!(classify_input(None), Input::Reask);
+        assert_eq!(classify_input(Some("/start")), Input::Leave);
+        assert_eq!(classify_input(Some("hi")), Input::Text("hi"));
+    }
+
+    #[test]
+    fn slot_card_marks_fallback_language() {
+        let s = store();
+        s.set_text(Slot::Welcome, Lang::Ru, "Привет");
+        let both = slot_card(&s, Slot::Welcome, LangMode::Both, Lang::Ru, 0);
+        assert!(both.contains("ru: Привет"), "{both}");
+        assert!(both.contains("en: не задан (показывается ru)"), "{both}");
+        // Режим «только en», задан только ru: видят ru — карточка так и говорит.
+        let en = slot_card(&s, Slot::Welcome, LangMode::En, Lang::Ru, 0);
+        assert!(en.contains("en: не задан (показывается ru)"), "{en}");
+        assert!(en.contains("Привет"), "{en}");
+        assert!(!en.contains("\nru:"), "{en}");
+        // Ничего не задано.
+        let none = slot_card(&s, Slot::Help, LangMode::Both, Lang::Ru, 0);
+        assert!(none.contains("ru: не задан\n"), "{none}");
+        assert!(none.ends_with("en: не задан"), "{none}");
+    }
+
+    #[test]
+    fn slot_card_truncates_long_text_safely() {
+        let s = store();
+        let long = format!("<b>{}</b> &amp;", "я".repeat(300));
+        s.set_text(Slot::Help, Lang::Ru, &long);
+        let c = slot_card(&s, Slot::Help, LangMode::Both, Lang::Ru, 0);
+        assert!(c.contains(&format!("{}…", "я".repeat(200))), "{c}");
+        assert!(!c.contains(&"я".repeat(201)));
+        assert!(!c.contains("<b>я"), "обрезанный текст — без тегов");
+        // Короткий текст показывается с оформлением.
+        s.set_text(Slot::Help, Lang::En, "<b>hi</b> &amp; bye");
+        let c = slot_card(&s, Slot::Help, LangMode::Both, Lang::Ru, 0);
+        assert!(c.contains("en: <b>hi</b> &amp; bye"), "{c}");
+    }
+
+    #[test]
+    fn slot_card_motd_shows_meta() {
+        let s = store();
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::Users,
+            expires_at: Some(1_000),
+        });
+        let c = slot_card(&s, Slot::Motd, LangMode::Both, Lang::Ru, 0);
+        assert!(c.contains("Аудитория: пользователи"), "{c}");
+        assert!(c.contains(&format!("до {}", fmt_date(1_000))), "{c}");
+        let c = slot_card(&s, Slot::Motd, LangMode::Both, Lang::Ru, 1_000);
+        assert!(c.contains("истекло"), "{c}");
+        // Лимит и подстановки слота — на карточке.
+        let w = slot_card(&s, Slot::Welcome, LangMode::Both, Lang::Ru, 0);
+        assert!(w.contains("1000") && w.contains("{name}"), "{w}");
+    }
+
+    #[test]
+    fn slot_summary_states() {
+        let s = store();
+        let line = |slot| slot_summary(&s, slot, LangMode::Both, Lang::Ru, 100);
+        assert!(
+            line(Slot::Welcome).ends_with("не задано"),
+            "{}",
+            line(Slot::Welcome)
+        );
+        s.set_text(Slot::Welcome, Lang::Ru, "x");
+        assert!(
+            line(Slot::Welcome).ends_with("— ru"),
+            "{}",
+            line(Slot::Welcome)
+        );
+        s.set_text(Slot::Welcome, Lang::En, "x");
+        assert!(
+            line(Slot::Welcome).ends_with("— ru, en"),
+            "{}",
+            line(Slot::Welcome)
+        );
+        // Название — само значение (экранированное).
+        s.set_text(Slot::ServiceName, Lang::Ru, "A&amp;B");
+        assert!(line(Slot::ServiceName).ends_with("— A&amp;B"));
+        // Объявление: языки, срок, аудитория.
+        s.set_text(Slot::Motd, Lang::Ru, "m");
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::Admins,
+            expires_at: Some(200),
+        });
+        let m = line(Slot::Motd);
+        assert!(m.contains("— ru"), "{m}");
+        assert!(m.contains(&format!("до {}", fmt_date(200))), "{m}");
+        assert!(m.contains("групповые админы"), "{m}");
+        let expired = slot_summary(&s, Slot::Motd, LangMode::Both, Lang::Ru, 200);
+        assert!(expired.contains("истекло"), "{expired}");
+    }
+
+    #[test]
+    fn preview_fills_sample_values() {
+        let s = store();
+        let now = 1_700_000_000;
+        let p = preview_text(
+            &s,
+            Slot::Welcome,
+            "{name} {limit} {date} {service}",
+            Lang::Ru,
+            "Ann<",
+            3,
+            now,
+        );
+        let date = fmt_date(now + 30 * 86_400);
+        assert!(p.ends_with(&format!("Ann&lt; 3 {date} AmneziaWG")), "{p}");
+    }
+
+    #[test]
+    fn motd_expiry_input() {
+        assert_eq!(motd_expiry_from("3d", 10), Some(10 + 259_200));
+        assert_eq!(motd_expiry_from(" 12h ", 0), Some(43_200));
+        assert_eq!(motd_expiry_from("abc", 10), None);
+    }
+
+    #[test]
+    fn card_menu_follows_mode_and_motd() {
+        let s = store();
+        let data = |kb: teloxide::types::InlineKeyboardMarkup| -> Vec<String> {
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .filter_map(|b| match &b.kind {
+                    teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let both = data(card_menu(&s, Slot::ConfigNote, LangMode::Both, Lang::Ru));
+        assert!(both.contains(&"tx:e:config_note:ru".to_string()));
+        assert!(both.contains(&"tx:e:config_note:en".to_string()));
+        assert!(both.contains(&"tx".to_string()));
+        // Нечего показывать и сбрасывать — кнопок предпросмотра и сброса нет.
+        assert!(!both
+            .iter()
+            .any(|d| d.starts_with("tx:p:") || d.starts_with("tx:ar:")));
+        s.set_text(Slot::ConfigNote, Lang::Ru, "x");
+        let en = data(card_menu(&s, Slot::ConfigNote, LangMode::En, Lang::Ru));
+        assert!(en.contains(&"tx:e:config_note:en".to_string()));
+        assert!(!en.contains(&"tx:e:config_note:ru".to_string()));
+        assert!(
+            en.contains(&"tx:p:config_note:en".to_string()),
+            "показывается ru"
+        );
+        assert!(!en.contains(&"tx:p:config_note:ru".to_string()));
+        assert!(en.contains(&"tx:ar:config_note".to_string()));
+        // Объявление: аудитория, срок; «снять срок» — только когда он есть.
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru));
+        assert!(m.contains(&"tx:aud".to_string()) && m.contains(&"tx:exp".to_string()));
+        assert!(!m.contains(&"tx:expclr".to_string()));
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::All,
+            expires_at: Some(5),
+        });
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru));
+        assert!(m.contains(&"tx:expclr".to_string()));
+        // Каждая кнопка списка и карточек укладывается в 64 байта и разбирается.
+        let mut all = data(list_menu(Lang::Ru));
+        for slot in Slot::ALL {
+            all.extend(data(card_menu(&s, slot, LangMode::Both, Lang::Ru)));
+        }
+        for d in all {
+            assert!(d.len() <= 64, "{d}");
+            if d != "settings" {
+                assert!(
+                    d == "tx" || parse_tx(d.strip_prefix("tx:").unwrap()).is_some(),
+                    "{d}"
+                );
+            }
+        }
+    }
+}

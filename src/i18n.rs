@@ -3902,6 +3902,308 @@ pub fn users_expiry_resumed(lang: Lang) -> String {
     )
 }
 
+// --- редактор своих текстов (только владелец) ---
+pub fn btn_texts(lang: Lang) -> String {
+    pick(lang, "✏️ Тексты", "✏️ Texts")
+}
+/// Заголовок списка слотов: режим языков строкой под ним.
+pub fn texts_title(lang: Lang, mode: LangMode) -> String {
+    format!(
+        "{}\n{}",
+        pick(lang, "✏️ <b>Свои тексты</b>", "✏️ <b>Custom texts</b>"),
+        btn_lang_mode(lang, mode)
+    )
+}
+/// Название слота с эмодзи — в списке, на кнопке и в карточке.
+pub fn slot_title(lang: Lang, slot: crate::texts::Slot) -> String {
+    use crate::texts::Slot;
+    match slot {
+        Slot::ServiceName => pick(lang, "🏷 Название", "🏷 Service name"),
+        Slot::Welcome => pick(lang, "👋 Приветствие", "👋 Welcome"),
+        Slot::Motd => pick(lang, "📢 Объявление", "📢 Announcement"),
+        Slot::ConfigNote => pick(lang, "📄 Инструкция к конфигу", "📄 Config instructions"),
+        Slot::Support => pick(lang, "🆘 Поддержка", "🆘 Support"),
+        Slot::RenewNote => pick(lang, "⏳ Как продлить", "⏳ How to renew"),
+        Slot::Help => pick(lang, "ℹ️ Помощь", "ℹ️ Help"),
+        Slot::Denied => pick(lang, "⛔ Ответ посторонним", "⛔ Reply to strangers"),
+    }
+}
+/// Где показывается слот — строка под заголовком карточки.
+pub fn slot_about(lang: Lang, slot: crate::texts::Slot) -> String {
+    use crate::texts::Slot;
+    match slot {
+        Slot::ServiceName => pick(
+            lang,
+            "Название в заголовках бота вместо AmneziaWG.",
+            "Name in the bot's headers instead of AmneziaWG.",
+        ),
+        Slot::Welcome => pick(
+            lang,
+            "Показывается новому пользователю вместо стандартного приветствия.",
+            "Shown to a new user instead of the standard welcome.",
+        ),
+        Slot::Motd => pick(
+            lang,
+            "Абзац под заголовком главного экрана.",
+            "A paragraph under the home screen header.",
+        ),
+        Slot::ConfigNote => pick(
+            lang,
+            "Приходит вместе с выданным конфигом.",
+            "Sent along with an issued config.",
+        ),
+        Slot::Support => pick(
+            lang,
+            "Контакт поддержки: в помощи, при отказе и при истечении срока.",
+            "Support contact: in help, on refusal and when access expires.",
+        ),
+        Slot::RenewNote => pick(
+            lang,
+            "Приписка к предупреждению об окончании срока.",
+            "Added to the access expiry warning.",
+        ),
+        Slot::Help => pick(
+            lang,
+            "Экран «Помощь» у пользователей и групповых админов.",
+            "The Help screen for users and group admins.",
+        ),
+        Slot::Denied => pick(
+            lang,
+            "Ответ тем, у кого нет доступа к боту.",
+            "Reply to people without access to the bot.",
+        ),
+    }
+}
+/// Слот не задан (строка списка).
+pub fn text_unset(lang: Lang) -> String {
+    pick(lang, "не задано", "not set")
+}
+/// Язык слота не задан; `shown` — язык, текст которого видят вместо него.
+pub fn text_lang_unset(lang: Lang, shown: Option<Lang>) -> String {
+    match shown {
+        Some(o) => match lang {
+            Lang::Ru => format!("не задан (показывается {})", lang_code(o)),
+            Lang::En => format!("not set ({} is shown)", lang_code(o)),
+        },
+        None => pick(lang, "не задан", "not set"),
+    }
+}
+pub fn text_placeholders(lang: Lang, tokens: &str) -> String {
+    match lang {
+        Lang::Ru => format!("Подстановки: {tokens}"),
+        Lang::En => format!("Placeholders: {tokens}"),
+    }
+}
+pub fn text_limit(lang: Lang, limit: usize) -> String {
+    match lang {
+        Lang::Ru => format!("Лимит: {limit} символов"),
+        Lang::En => format!("Limit: {limit} characters"),
+    }
+}
+pub fn motd_audience_label(lang: Lang, a: crate::texts::Audience) -> String {
+    use crate::texts::Audience;
+    match a {
+        Audience::All => pick(lang, "все", "everyone"),
+        Audience::Users => pick(lang, "пользователи", "users"),
+        Audience::Admins => pick(lang, "групповые админы", "group admins"),
+    }
+}
+pub fn btn_motd_audience(lang: Lang, a: crate::texts::Audience) -> String {
+    match lang {
+        Lang::Ru => format!("👥 Аудитория: {}", motd_audience_label(lang, a)),
+        Lang::En => format!("👥 Audience: {}", motd_audience_label(lang, a)),
+    }
+}
+/// Срок объявления: `None` — бессрочно, иначе дата и признак «истекло».
+pub fn motd_expiry_label(lang: Lang, expires_at: Option<i64>, now: i64) -> String {
+    match expires_at {
+        None => pick(lang, "без срока", "no end date"),
+        Some(t) if t <= now => pick(lang, "истекло", "expired"),
+        Some(t) => match lang {
+            Lang::Ru => format!("до {}", fmt_date(t)),
+            Lang::En => format!("until {}", fmt_date(t)),
+        },
+    }
+}
+/// Строки параметров объявления на его карточке.
+pub fn motd_card_meta(lang: Lang, a: crate::texts::Audience, expiry: &str) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "Аудитория: {}\nСрок: {expiry}",
+            motd_audience_label(lang, a)
+        ),
+        Lang::En => format!("Audience: {}\nEnd: {expiry}", motd_audience_label(lang, a)),
+    }
+}
+pub fn btn_text_edit(lang: Lang, l: Lang) -> String {
+    let _ = lang;
+    format!("✏️ {}", lang_code(l))
+}
+pub fn btn_text_preview(lang: Lang, l: Lang) -> String {
+    match lang {
+        Lang::Ru => format!("👁 Предпросмотр {}", lang_code(l)),
+        Lang::En => format!("👁 Preview {}", lang_code(l)),
+    }
+}
+pub fn btn_text_reset(lang: Lang) -> String {
+    pick(lang, "♻️ Сбросить", "♻️ Reset")
+}
+pub fn btn_text_reset_yes(lang: Lang) -> String {
+    pick(lang, "♻️ Да, сбросить", "♻️ Yes, reset")
+}
+pub fn btn_text_back(lang: Lang) -> String {
+    pick(lang, "‹ Назад", "‹ Back")
+}
+pub fn btn_text_save(lang: Lang) -> String {
+    pick(lang, "✅ Сохранить", "✅ Save")
+}
+pub fn btn_text_redo(lang: Lang) -> String {
+    pick(lang, "✏️ Заново", "✏️ Again")
+}
+pub fn btn_text_cancel(lang: Lang) -> String {
+    pick(lang, "Отмена", "Cancel")
+}
+pub fn btn_motd_expiry(lang: Lang) -> String {
+    pick(lang, "⏱ Срок", "⏱ End date")
+}
+pub fn btn_motd_expiry_clear(lang: Lang) -> String {
+    pick(lang, "✖️ Снять срок", "✖️ Remove end date")
+}
+/// Просьба прислать текст слота; `title` — название слота, `l` — язык текста.
+pub fn text_prompt(
+    lang: Lang,
+    title: &str,
+    l: Lang,
+    limit: usize,
+    tokens: &str,
+    plain: bool,
+) -> String {
+    let code = lang_code(l);
+    let mut out = match lang {
+        Lang::Ru => format!(
+            "✏️ <b>{title}</b> · {code}\n\nПришлите текст одним сообщением. Оформление Telegram (жирный, курсив, ссылки) сохранится.\n{}",
+            text_limit(lang, limit)
+        ),
+        Lang::En => format!(
+            "✏️ <b>{title}</b> · {code}\n\nSend the text in one message. Telegram formatting (bold, italic, links) is kept.\n{}",
+            text_limit(lang, limit)
+        ),
+    };
+    if plain {
+        out.push('\n');
+        out.push_str(&pick(
+            lang,
+            "Одна строка, без оформления.",
+            "One line, no formatting.",
+        ));
+    }
+    if !tokens.is_empty() {
+        out.push('\n');
+        out.push_str(&text_placeholders(lang, tokens));
+    }
+    out
+}
+pub fn text_need_text(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Нужен текст — фото, стикеры и файлы не подходят.",
+        "⚠️ Text is needed — photos, stickers and files won't do.",
+    )
+}
+/// Почему текст не принят (без префикса) — для редактора и загрузки файла.
+pub fn text_error_reason(lang: Lang, e: &crate::texts::TextError) -> String {
+    use crate::texts::TextError;
+    match e {
+        TextError::Empty => pick(lang, "текст пустой.", "the text is empty."),
+        TextError::TooLong { len, limit } => match lang {
+            Lang::Ru => format!(
+                "слишком длинный: {len} символов при лимите {limit} (подстановки считаются по наибольшей длине)."
+            ),
+            Lang::En => format!(
+                "too long: {len} characters, the limit is {limit} (placeholders count at their longest)."
+            ),
+        },
+        TextError::MultiLine => pick(lang, "нужна одна строка.", "it must be one line."),
+        TextError::BadTag(t) => match lang {
+            Lang::Ru => format!("оформление «{}» не поддерживается.", html_escape(t)),
+            Lang::En => format!("formatting “{}” is not supported.", html_escape(t)),
+        },
+        TextError::Unbalanced => pick(
+            lang,
+            "оформление вложено неправильно.",
+            "formatting is nested incorrectly.",
+        ),
+        TextError::BadLink(l) => match lang {
+            Lang::Ru => format!(
+                "ссылка «{}» не принимается: только http, https и tg.",
+                html_escape(l)
+            ),
+            Lang::En => format!(
+                "link “{}” is not accepted: only http, https and tg.",
+                html_escape(l)
+            ),
+        },
+        TextError::Unescaped => pick(
+            lang,
+            "символы &lt;, &gt; и &amp; должны быть экранированы.",
+            "the characters &lt;, &gt; and &amp; must be escaped.",
+        ),
+    }
+}
+pub fn text_rejected(lang: Lang, reason: &str) -> String {
+    match lang {
+        Lang::Ru => format!("⚠️ Текст не принят: {reason}"),
+        Lang::En => format!("⚠️ Text rejected: {reason}"),
+    }
+}
+pub fn text_preview_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось показать текст — Telegram его не принял.",
+        "⚠️ Could not show the text — Telegram rejected it.",
+    )
+}
+pub fn text_preview_header(lang: Lang, l: Lang) -> String {
+    match lang {
+        Lang::Ru => format!("👁 <i>Предпросмотр · {}</i>", lang_code(l)),
+        Lang::En => format!("👁 <i>Preview · {}</i>", lang_code(l)),
+    }
+}
+pub fn text_save_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось сохранить текст.",
+        "⚠️ Could not save the text.",
+    )
+}
+/// Подтверждение сброса: сбрасываются оба языка, у объявления — и его параметры.
+pub fn confirm_text_reset(lang: Lang, title: &str, motd: bool) -> String {
+    let mut out = match lang {
+        Lang::Ru => format!(
+            "Сбросить <b>{title}</b>?\nУдалятся тексты на обоих языках (ru и en), даже если бот сейчас работает на одном. Вернётся стандартное поведение."
+        ),
+        Lang::En => format!(
+            "Reset <b>{title}</b>?\nTexts in both languages (ru and en) are removed, even if the bot runs in one language now. The standard behaviour returns."
+        ),
+    };
+    if motd {
+        out.push('\n');
+        out.push_str(&pick(
+            lang,
+            "Аудитория и срок объявления тоже сбросятся.",
+            "The announcement's audience and end date are reset too.",
+        ));
+    }
+    out
+}
+pub fn ask_motd_expiry(lang: Lang) -> String {
+    pick(
+        lang,
+        "⏱ Через сколько снять объявление? Например 3d, 12h, 2w.",
+        "⏱ When should the announcement end? E.g. 3d, 12h, 2w.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4178,6 +4480,65 @@ mod tests {
                 assert!(!choose_language(mode).is_empty());
             }
             assert!(!access_denied(l).is_empty());
+            // редактор своих текстов
+            {
+                use crate::texts::{Audience, Slot, TextError};
+                assert!(!btn_texts(l).is_empty());
+                for mode in [
+                    crate::texts::LangMode::Both,
+                    crate::texts::LangMode::Ru,
+                    crate::texts::LangMode::En,
+                ] {
+                    assert!(!texts_title(l, mode).is_empty());
+                }
+                for s in Slot::ALL {
+                    assert!(!slot_title(l, s).is_empty());
+                    assert!(!slot_about(l, s).is_empty());
+                }
+                for a in [Audience::All, Audience::Users, Audience::Admins] {
+                    assert!(!motd_audience_label(l, a).is_empty());
+                    assert!(!btn_motd_audience(l, a).is_empty());
+                    assert!(!motd_card_meta(l, a, "x").is_empty());
+                }
+                for e in [
+                    TextError::Empty,
+                    TextError::TooLong { len: 2, limit: 1 },
+                    TextError::MultiLine,
+                    TextError::BadTag("x<".into()),
+                    TextError::Unbalanced,
+                    TextError::BadLink("x".into()),
+                    TextError::Unescaped,
+                ] {
+                    assert!(!text_error_reason(l, &e).is_empty());
+                }
+                assert!(text_error_reason(l, &TextError::BadTag("x<".into())).contains("x&lt;"));
+                assert!(!text_unset(l).is_empty());
+                assert!(!text_lang_unset(l, None).is_empty());
+                assert!(text_lang_unset(l, Some(Lang::En)).contains("en"));
+                assert!(!text_placeholders(l, "{name}").is_empty());
+                assert!(!text_limit(l, 5).is_empty());
+                assert!(!motd_expiry_label(l, None, 0).is_empty());
+                assert!(!motd_expiry_label(l, Some(1), 5).is_empty());
+                assert!(!motd_expiry_label(l, Some(9), 5).is_empty());
+                assert!(!btn_text_edit(l, Lang::Ru).is_empty());
+                assert!(!btn_text_preview(l, Lang::En).is_empty());
+                assert!(!btn_text_reset(l).is_empty());
+                assert!(!btn_text_reset_yes(l).is_empty());
+                assert!(!btn_text_back(l).is_empty());
+                assert!(!btn_text_save(l).is_empty());
+                assert!(!btn_text_redo(l).is_empty());
+                assert!(!btn_text_cancel(l).is_empty());
+                assert!(!btn_motd_expiry(l).is_empty());
+                assert!(!btn_motd_expiry_clear(l).is_empty());
+                assert!(!text_prompt(l, "t", Lang::Ru, 5, "{x}", true).is_empty());
+                assert!(!text_need_text(l).is_empty());
+                assert!(!text_rejected(l, "r").is_empty());
+                assert!(!text_preview_failed(l).is_empty());
+                assert!(!text_preview_header(l, Lang::Ru).is_empty());
+                assert!(!text_save_failed(l).is_empty());
+                assert!(!confirm_text_reset(l, "t", true).is_empty());
+                assert!(!ask_motd_expiry(l).is_empty());
+            }
             assert!(!ask_client_name(l, true).is_empty());
             assert!(!ask_expiry(l).is_empty());
             assert!(!settings_title(l, true, true, true, true, true).is_empty());
