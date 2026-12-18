@@ -10,6 +10,7 @@ use crate::bot::{menu, render};
 use crate::error::Error;
 use crate::i18n::{self, Lang};
 use crate::store::{EventKind, Store, UserAdd, UserInviteUse, UserRow};
+use crate::texts::{self, Slot};
 use crate::vpn::model::AddResult;
 use crate::vpn::validate::{extend_deadline, user_config_name, USER_LABEL_MAX};
 use crate::vpn::Vpn;
@@ -167,6 +168,7 @@ fn my_screen_text(
     limit: i64,
     expires_at: Option<i64>,
     full: bool,
+    support: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
     if let Some(s) = service {
@@ -176,9 +178,23 @@ fn my_screen_text(
     lines.push(i18n::my_access_line(lang, expires_at));
     if full {
         lines.push(String::new());
-        lines.push(i18n::my_limit_reached(lang));
+        lines.push(i18n::my_limit_reached(lang, support));
     }
     lines.join("\n")
+}
+
+/// Свои тексты владельца для системных сообщений: контакт поддержки и приписка
+/// о продлении (с подстановкой даты окончания доступа или слова «бессрочно»).
+/// Оба уже экранированный HTML; `None` — слот не задан.
+pub(crate) fn support_and_renew(
+    store: &Store,
+    lang: Lang,
+    expires_at: Option<i64>,
+) -> (Option<String>, Option<String>) {
+    let support = texts::render(store, Slot::Support, lang, None, None, None);
+    let date = expires_at.map_or_else(|| i18n::no_end_date(lang), i18n::fmt_date);
+    let renew = texts::render(store, Slot::RenewNote, lang, None, None, Some(&date));
+    (support, renew)
 }
 
 /// Текст и клавиатура «Моих конфигов». Истёкшему (и потерявшему строку в
@@ -186,8 +202,15 @@ fn my_screen_text(
 /// меню; пользователю этот экран домашний, возвращаться некуда.
 fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKeyboardMarkup) {
     let ga = !store.admin_group_ids(uid).is_empty();
-    let expired = || (i18n::my_expired(lang), menu::my_expired_menu(lang, ga));
-    let Some(u) = store.user(uid) else {
+    let user = store.user(uid);
+    let (support, renew) = support_and_renew(store, lang, user.as_ref().and_then(|u| u.expires_at));
+    let expired = || {
+        (
+            i18n::my_expired(lang, support.as_deref(), renew.as_deref()),
+            menu::my_expired_menu(lang, ga),
+        )
+    };
+    let Some(u) = user else {
         return expired();
     };
     let names = store.user_client_names(uid);
@@ -205,6 +228,7 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
         limit,
         u.expires_at,
         gate == IssueGate::Full,
+        support.as_deref(),
     );
     (
         text,
@@ -1197,20 +1221,45 @@ pub async fn join_by_invite(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn my_screen_text_uses_support_in_limit_line() {
+        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, Some("@help"));
+        assert!(t.contains("@help") && !t.contains("администратор"), "{t}");
+        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None);
+        assert!(t.contains("администратор"), "{t}");
+    }
+    #[test]
+    fn my_screen_expired_has_support_and_renew_with_date() {
+        use crate::texts::Slot;
+        let store = Store::open_in_memory();
+        store.add_user(5, "Ann", None, 1, 10);
+        assert!(store.set_user_expiry(5, Some(100)));
+        assert!(store.set_text(Slot::Support, Lang::Ru, "@help"));
+        assert!(store.set_text(Slot::RenewNote, Lang::Ru, "До {date}"));
+        let (text, _) = my_screen(Lang::Ru, &store, 5, 200);
+        assert!(text.contains("@help"), "{text}");
+        assert!(
+            text.ends_with(&format!("\n\nДо {}", i18n::fmt_date(100))),
+            "{text}"
+        );
+        // без строки в users — слово вместо даты
+        let (text, _) = my_screen(Lang::Ru, &store, 6, 200);
+        assert!(text.ends_with("\n\nДо бессрочно"), "{text}");
+    }
+    #[test]
     fn my_screen_text_has_service_line_only_when_set() {
-        let plain = my_screen_text(Lang::Ru, None, 1, 3, Some(100), false);
+        let plain = my_screen_text(Lang::Ru, None, 1, 3, Some(100), false, None);
         assert!(
             plain.starts_with("🔑"),
             "без названия первая строка — заголовок: {plain}"
         );
-        let named = my_screen_text(Lang::Ru, Some("Nord"), 1, 3, Some(100), false);
+        let named = my_screen_text(Lang::Ru, Some("Nord"), 1, 3, Some(100), false, None);
         let mut it = named.lines();
         assert_eq!(it.next(), Some("<b>Nord</b>"));
         assert!(it.next().unwrap().starts_with("🔑"));
         assert!(!plain.contains("Nord"));
         assert_eq!(named.lines().skip(1).collect::<Vec<_>>().join("\n"), plain);
-        let full = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true);
-        assert!(full.contains(&i18n::my_limit_reached(Lang::Ru)));
+        let full = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None);
+        assert!(full.contains(&i18n::my_limit_reached(Lang::Ru, None)));
     }
 
     #[test]

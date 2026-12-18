@@ -3164,21 +3164,48 @@ pub fn my_access_line(lang: Lang, expires_at: Option<i64>) -> String {
         (Lang::En, None) => "Access without an end date".to_string(),
     }
 }
-pub fn my_limit_reached(lang: Lang) -> String {
+/// Дописывает приписку о продлении отдельным абзацем (`renew` уже готовый HTML).
+fn with_renew(text: String, renew: Option<&str>) -> String {
+    match renew {
+        Some(r) => format!("{text}\n\n{r}"),
+        None => text,
+    }
+}
+/// Слово вместо даты для пользователя без срока доступа.
+pub fn no_end_date(lang: Lang) -> String {
     match lang {
-        Lang::Ru => "Лимит исчерпан — удалите ненужный конфиг или обратитесь к администратору.",
-        Lang::En => {
-            "Limit reached — delete a config you no longer need or contact the administrator."
-        }
+        Lang::Ru => "бессрочно",
+        Lang::En => "no end date",
     }
     .to_string()
 }
-pub fn my_expired(lang: Lang) -> String {
-    match lang {
-        Lang::Ru => "⛔ Срок доступа истёк, обратитесь к администратору.",
-        Lang::En => "⛔ Your access has expired, contact the administrator.",
+/// `support` — готовый (уже экранированный) контакт поддержки; `None` —
+/// прежняя формулировка про администратора.
+pub fn my_limit_reached(lang: Lang, support: Option<&str>) -> String {
+    match (lang, support) {
+        (Lang::Ru, None) => {
+            "Лимит исчерпан — удалите ненужный конфиг или обратитесь к администратору.".to_string()
+        }
+        (Lang::Ru, Some(s)) => {
+            format!("Лимит исчерпан — удалите ненужный конфиг или напишите: {s}.")
+        }
+        (Lang::En, None) => {
+            "Limit reached — delete a config you no longer need or contact the administrator."
+                .to_string()
+        }
+        (Lang::En, Some(s)) => {
+            format!("Limit reached — delete a config you no longer need or contact: {s}.")
+        }
     }
-    .to_string()
+}
+pub fn my_expired(lang: Lang, support: Option<&str>, renew: Option<&str>) -> String {
+    let text = match (lang, support) {
+        (Lang::Ru, None) => "⛔ Срок доступа истёк, обратитесь к администратору.".to_string(),
+        (Lang::Ru, Some(s)) => format!("⛔ Срок доступа истёк, напишите: {s}."),
+        (Lang::En, None) => "⛔ Your access has expired, contact the administrator.".to_string(),
+        (Lang::En, Some(s)) => format!("⛔ Your access has expired, contact: {s}."),
+    };
+    with_renew(text, renew)
 }
 pub fn my_ask_label(lang: Lang, max: usize) -> String {
     match lang {
@@ -3718,19 +3745,34 @@ pub fn fmt_left(lang: Lang, secs: i64) -> String {
         }
     }
 }
-pub fn user_expiry_warn_user(lang: Lang, expires_at: i64, now: i64) -> String {
+pub fn user_expiry_warn_user(
+    lang: Lang,
+    expires_at: i64,
+    now: i64,
+    support: Option<&str>,
+    renew: Option<&str>,
+) -> String {
     let left = fmt_left(lang, expires_at - now);
     let date = fmt_date(expires_at);
-    match lang {
-        Lang::Ru => format!(
+    let text = match (lang, support) {
+        (Lang::Ru, None) => format!(
             "⏳ Срок доступа истекает через {left} ({date}). После этого конфиги \
              будут удалены. Чтобы продлить, обратитесь к администратору."
         ),
-        Lang::En => format!(
+        (Lang::Ru, Some(s)) => format!(
+            "⏳ Срок доступа истекает через {left} ({date}). После этого конфиги \
+             будут удалены. Чтобы продлить, напишите: {s}."
+        ),
+        (Lang::En, None) => format!(
             "⏳ Your access expires in {left} ({date}). Your configs will then be \
              deleted. Contact the administrator to extend it."
         ),
-    }
+        (Lang::En, Some(s)) => format!(
+            "⏳ Your access expires in {left} ({date}). Your configs will then be \
+             deleted. To extend it, contact: {s}."
+        ),
+    };
+    with_renew(text, renew)
 }
 pub fn user_expiry_warn_owner(lang: Lang, label: &str, expires_at: i64, now: i64) -> String {
     let n = html_escape(label);
@@ -3744,23 +3786,43 @@ pub fn user_expiry_warn_owner(lang: Lang, label: &str, expires_at: i64, now: i64
     }
 }
 /// `removed` — сколько конфигов удалено при истечении (0 — их уже не было).
-pub fn user_expired_user(lang: Lang, removed: usize) -> String {
-    match (lang, removed) {
-        (Lang::Ru, 0) => {
+pub fn user_expired_user(
+    lang: Lang,
+    removed: usize,
+    support: Option<&str>,
+    renew: Option<&str>,
+) -> String {
+    let text = match (lang, removed, support) {
+        (Lang::Ru, 0, None) => {
             "⛔ Срок доступа истёк. Чтобы продлить доступ, обратитесь к администратору.".to_string()
         }
-        (Lang::Ru, k) => format!(
+        (Lang::Ru, 0, Some(s)) => {
+            format!("⛔ Срок доступа истёк. Чтобы продлить доступ, напишите: {s}.")
+        }
+        (Lang::Ru, k, None) => format!(
             "⛔ Срок доступа истёк, ваши конфиги удалены ({k}). Чтобы продлить доступ, \
              обратитесь к администратору."
         ),
-        (Lang::En, 0) => {
+        (Lang::Ru, k, Some(s)) => format!(
+            "⛔ Срок доступа истёк, ваши конфиги удалены ({k}). Чтобы продлить доступ, \
+             напишите: {s}."
+        ),
+        (Lang::En, 0, None) => {
             "⛔ Your access has expired. Contact the administrator to extend it.".to_string()
         }
-        (Lang::En, k) => format!(
+        (Lang::En, 0, Some(s)) => {
+            format!("⛔ Your access has expired. To extend it, contact: {s}.")
+        }
+        (Lang::En, k, None) => format!(
             "⛔ Your access has expired and your configs have been deleted ({k}). \
              Contact the administrator to extend it."
         ),
-    }
+        (Lang::En, k, Some(s)) => format!(
+            "⛔ Your access has expired and your configs have been deleted ({k}). \
+             To extend it, contact: {s}."
+        ),
+    };
+    with_renew(text, renew)
 }
 /// `removed` — сколько конфигов удалено на этом тике (0 — их уже не было).
 pub fn user_expired_owner(lang: Lang, label: &str, removed: usize) -> String {
@@ -3818,6 +3880,50 @@ pub fn users_expiry_resumed(lang: Lang) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn support_replaces_admin_clause() {
+        for l in [Lang::Ru, Lang::En] {
+            let base = my_limit_reached(l, None);
+            let with = my_limit_reached(l, Some("@help"));
+            assert!(with.contains("@help"));
+            assert!(!with.contains("администратор") && !with.contains("administrator"));
+            assert!(base.contains("администратор") || base.contains("administrator"));
+            for t in [
+                my_expired(l, Some("@help"), None),
+                user_expiry_warn_user(l, 1000, 0, Some("@help"), None),
+                user_expired_user(l, 0, Some("@help"), None),
+                user_expired_user(l, 2, Some("@help"), None),
+            ] {
+                assert!(t.contains("@help"), "{t}");
+                assert!(
+                    !t.contains("администратор") && !t.contains("administrator"),
+                    "{t}"
+                );
+            }
+            assert!(!no_end_date(l).is_empty());
+        }
+    }
+    #[test]
+    fn renew_note_is_appended_as_paragraph() {
+        let t = user_expired_user(Lang::Ru, 2, Some("@help"), Some("Оплата: карта"));
+        assert!(t.ends_with("\n\nОплата: карта"));
+        assert!(t.contains("@help"));
+        let w = user_expiry_warn_user(Lang::En, 1000, 0, None, Some("Pay"));
+        assert!(w.ends_with("\n\nPay"));
+        assert!(w.contains("administrator"));
+        assert!(my_expired(Lang::En, None, Some("Pay")).ends_with("\n\nPay"));
+    }
+    #[test]
+    fn expired_texts_unchanged_without_custom() {
+        assert_eq!(
+            my_expired(Lang::Ru, None, None),
+            "⛔ Срок доступа истёк, обратитесь к администратору."
+        );
+        assert_eq!(
+            user_expired_user(Lang::En, 0, None, None),
+            "⛔ Your access has expired. Contact the administrator to extend it."
+        );
+    }
     #[test]
     fn menu_title_default_and_custom() {
         assert_eq!(menu_title(Lang::Ru, None), "🔐 <b>AmneziaWG</b>");

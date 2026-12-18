@@ -16,7 +16,7 @@ use crate::bot::State;
 use crate::config::Config;
 use crate::i18n::{self, Lang};
 use crate::store::{EventKind, ListScope, Store};
-use crate::texts::LangMode;
+use crate::texts::{self, LangMode, Slot};
 use crate::vpn::Vpn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -717,6 +717,15 @@ fn unknown_action_text(lang: Lang) -> &'static str {
     match lang {
         Lang::Ru => "Неизвестное действие.",
         Lang::En => "Unknown action.",
+    }
+}
+
+/// Ответ постороннему: свой текст владельца (HTML, `true`) или обычный
+/// «Доступ запрещён» (обычный текст, `false`).
+fn denied_reply(store: &Store, lang: Lang) -> (String, bool) {
+    match texts::render(store, Slot::Denied, lang, None, None, None) {
+        Some(t) => (t, true),
+        None => (i18n::access_denied(lang), false),
     }
 }
 
@@ -1814,9 +1823,13 @@ async fn message_handler(
     }
     if role == Role::Denied {
         tracing::warn!(user_id = uid, "отклонён доступ (message)");
-        let lang = settings.lang(uid);
-        bot.send_message(msg.chat.id, i18n::access_denied(lang))
-            .await?;
+        let (text, html) = denied_reply(&settings, settings.lang(uid));
+        let req = bot.send_message(msg.chat.id, text);
+        if html {
+            req.parse_mode(ParseMode::Html).await?;
+        } else {
+            req.await?;
+        }
         return Ok(());
     }
     let lang = settings.lang(uid);
@@ -6247,6 +6260,21 @@ pub fn schema() -> teloxide::dispatching::UpdateHandler<Box<dyn std::error::Erro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn denied_text_for_stranger() {
+        use crate::texts::Slot;
+        let store = Store::open_in_memory();
+        assert_eq!(
+            denied_reply(&store, Lang::Ru),
+            (i18n::access_denied(Lang::Ru), false)
+        );
+        assert!(store.set_text(Slot::Support, Lang::Ru, "@x"));
+        assert!(store.set_text(Slot::Denied, Lang::Ru, "Напишите {support}"));
+        assert_eq!(
+            denied_reply(&store, Lang::Ru),
+            ("Напишите @x".to_string(), true)
+        );
+    }
     #[test]
     fn lang_button_ignored_in_single_mode() {
         use crate::texts::LangMode;
