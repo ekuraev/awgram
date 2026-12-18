@@ -4000,6 +4000,15 @@ mod tests {
         };
         for l in [Lang::Ru, Lang::En] {
             assert!(!menu_title(l).is_empty());
+            for mode in [
+                crate::texts::LangMode::Both,
+                crate::texts::LangMode::Ru,
+                crate::texts::LangMode::En,
+            ] {
+                assert!(!btn_lang_mode(l, mode).is_empty());
+                assert!(!private_only(mode).is_empty());
+                assert!(!choose_language(mode).is_empty());
+            }
             assert!(!access_denied(l).is_empty());
             assert!(!ask_client_name(l, true).is_empty());
             assert!(!ask_expiry(l).is_empty());

@@ -405,6 +405,7 @@ pub fn my_configs_menu(
     names: &[String],
     can_issue: bool,
     ga: bool,
+    mode: LangMode,
 ) -> InlineKeyboardMarkup {
     let mut rows: Vec<Vec<InlineKeyboardButton>> = names
         .iter()
@@ -413,7 +414,10 @@ pub fn my_configs_menu(
     if can_issue {
         rows.push(vec![cb(&i18n::btn_my_issue(lang), "my:new")]);
     }
-    rows.push(vec![cb(&i18n::btn_language(lang), "lang:pick")]);
+    // В принудительном режиме язык один на всех — кнопки выбора нет.
+    if mode.forced().is_none() {
+        rows.push(vec![cb(&i18n::btn_language(lang), "lang:pick")]);
+    }
     if ga {
         rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
     }
@@ -2661,9 +2665,32 @@ mod tests {
     }
 
     #[test]
+    fn my_configs_menu_hides_language_button_in_single_mode() {
+        let names = vec!["k7q-phone".to_string()];
+        let both = all_callback_data(&my_configs_menu(
+            Lang::Ru,
+            &names,
+            true,
+            false,
+            LangMode::Both,
+        ));
+        assert!(both.contains(&"lang:pick".to_string()));
+        for mode in [LangMode::Ru, LangMode::En] {
+            let single = all_callback_data(&my_configs_menu(Lang::Ru, &names, true, false, mode));
+            assert!(!single.contains(&"lang:pick".to_string()));
+        }
+    }
+
+    #[test]
     fn my_configs_menu_hides_issue_when_blocked() {
         let names = vec!["k7q-phone".to_string()];
-        let blocked = all_callback_data(&my_configs_menu(Lang::Ru, &names, false, false));
+        let blocked = all_callback_data(&my_configs_menu(
+            Lang::Ru,
+            &names,
+            false,
+            false,
+            LangMode::Both,
+        ));
         assert!(!blocked.contains(&"my:new".to_string()), "{blocked:?}");
         assert!(
             blocked.contains(&"my:c:k7q-phone".to_string()),
@@ -2671,7 +2698,13 @@ mod tests {
         );
         // пользователю «Назад» не нужен: это его домашний экран
         assert!(!blocked.contains(&"menu".to_string()), "{blocked:?}");
-        let open = all_callback_data(&my_configs_menu(Lang::Ru, &names, true, true));
+        let open = all_callback_data(&my_configs_menu(
+            Lang::Ru,
+            &names,
+            true,
+            true,
+            LangMode::Both,
+        ));
         assert!(open.contains(&"my:new".to_string()), "{open:?}");
         // групповой админ возвращается в своё меню
         assert!(open.contains(&"menu".to_string()), "{open:?}");

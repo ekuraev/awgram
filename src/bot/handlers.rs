@@ -4861,10 +4861,25 @@ async fn callback_handler(
             )
             .await;
         }
-        Action::Lang(code) => match i18n::parse_lang(&code) {
-            Some(l) => {
-                apply_lang_choice(&settings, uid, l);
-                // Язык берём из стора: в принудительном режиме он не равен l.
+        Action::Lang(code) => {
+            let chosen = i18n::parse_lang(&code);
+            if chosen.is_none() && settings.lang_mode().forced().is_none() {
+                // «🌐 Язык» с экрана пользователя (`lang:pick`): тот же выбор,
+                // что при первом запуске.
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::choose_language(settings.lang_mode()),
+                    menu::language_select(),
+                )
+                .await;
+            } else {
+                // В принудительном режиме и выбор, и `lang:pick` сводятся к
+                // перерисовке домашнего экрана на языке из стора.
+                if let Some(l) = chosen {
+                    apply_lang_choice(&settings, uid, l);
+                }
                 let l = settings.lang(uid);
                 if role == Role::User {
                     users::show_my_configs(&bot, chat, Some(msg_id), l, &settings, uid).await;
@@ -4879,19 +4894,7 @@ async fn callback_handler(
                     .await;
                 }
             }
-            // «🌐 Язык» с экрана пользователя (`lang:pick`): тот же выбор,
-            // что при первом запуске.
-            None => {
-                edit_or_send(
-                    &bot,
-                    chat,
-                    msg_id,
-                    i18n::choose_language(settings.lang_mode()),
-                    menu::language_select(),
-                )
-                .await;
-            }
-        },
+        }
         Action::SetLang(code) => {
             if let Some(l) = i18n::parse_lang(&code) {
                 apply_lang_choice(&settings, uid, l);
@@ -7055,7 +7058,13 @@ mod tests {
             menu::group_select_menu(Lang::Ru, &[sample_group()]),
             menu::ga_main_menu(Lang::Ru, true, true),
             menu::user_home_menu(Lang::Ru),
-            menu::my_configs_menu(Lang::Ru, &["k7q-phone".to_string()], true, true),
+            menu::my_configs_menu(
+                Lang::Ru,
+                &["k7q-phone".to_string()],
+                true,
+                true,
+                LangMode::Both,
+            ),
             menu::my_config_card_menu(Lang::Ru, "k7q-phone"),
             menu::my_confirm_menu(Lang::Ru, "my:rg:k7q-phone", "my:c:k7q-phone"),
             menu::my_confirm_menu(Lang::Ru, "my:dg:k7q-phone", "my:c:k7q-phone"),

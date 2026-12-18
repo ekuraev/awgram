@@ -183,7 +183,7 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
     }
     (
         lines.join("\n"),
-        menu::my_configs_menu(lang, &names, gate == IssueGate::Ok, ga),
+        menu::my_configs_menu(lang, &names, gate == IssueGate::Ok, ga, store.lang_mode()),
     )
 }
 
