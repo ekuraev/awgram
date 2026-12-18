@@ -4169,6 +4169,20 @@ pub fn text_preview_header(lang: Lang, l: Lang) -> String {
         Lang::En => format!("👁 <i>Preview · {}</i>", lang_code(l)),
     }
 }
+pub fn text_preview_stale(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Этот предпросмотр устарел — текст не сохранён. Откройте слот и пришлите текст заново.",
+        "⚠️ This preview is outdated — the text was not saved. Open the slot and send the text again.",
+    )
+}
+pub fn text_change_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось сохранить изменение.",
+        "⚠️ Could not save the change.",
+    )
+}
 pub fn text_save_failed(lang: Lang) -> String {
     pick(
         lang,
@@ -4536,6 +4550,8 @@ mod tests {
                 assert!(!text_preview_failed(l).is_empty());
                 assert!(!text_preview_header(l, Lang::Ru).is_empty());
                 assert!(!text_save_failed(l).is_empty());
+                assert!(!text_preview_stale(l).is_empty());
+                assert!(!text_change_failed(l).is_empty());
                 assert!(!confirm_text_reset(l, "t", true).is_empty());
                 assert!(!ask_motd_expiry(l).is_empty());
             }

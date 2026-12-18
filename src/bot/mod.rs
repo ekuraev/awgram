@@ -189,11 +189,13 @@ pub enum State {
         lang: Lang,
         prompt: MessageId,
     },
-    /// Предпросмотр показан; `html` сохраняется только по кнопке «Сохранить».
+    /// Предпросмотр показан; `html` сохраняется только по кнопке «Сохранить»
+    /// именно этого предпросмотра (`preview` — id его сообщения).
     ConfirmText {
         slot: Slot,
         lang: Lang,
         html: String,
+        preview: MessageId,
     },
     /// Срок объявления («3d», «12h»…).
     AwaitingMotdExpiry {
@@ -280,6 +282,7 @@ mod tests {
             slot: Slot::Help,
             lang: Lang::Ru,
             html: "x".into(),
+            preview: p,
         };
         let _ = State::AwaitingMotdExpiry { prompt: p };
     }

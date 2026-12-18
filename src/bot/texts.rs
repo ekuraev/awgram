@@ -368,6 +368,26 @@ pub fn parse_tx(rest: &str) -> Option<Action> {
 // --- экраны (Telegram) ---
 
 pub async fn show_list(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
+    show_list_with(bot, chat, msg_id, lang, store, None).await;
+}
+
+/// Строка-уведомление над экраном (если есть).
+fn with_notice(notice: Option<String>, text: String) -> String {
+    match notice {
+        Some(n) => format!("{n}\n\n{text}"),
+        None => text,
+    }
+}
+
+/// Список слотов; `notice` — строка над ним (например, «предпросмотр устарел»).
+async fn show_list_with(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    notice: Option<String>,
+) {
     let mode = store.lang_mode();
     let now = now_epoch();
     let lines: Vec<String> = Slot::ALL
@@ -375,7 +395,14 @@ pub async fn show_list(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, s
         .map(|s| slot_summary(store, s, mode, lang, now))
         .collect();
     let text = format!("{}\n\n{}", i18n::texts_title(lang, mode), lines.join("\n"));
-    edit_or_send(bot, chat, msg_id, text, list_menu(lang)).await;
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        with_notice(notice, text),
+        list_menu(lang),
+    )
+    .await;
 }
 
 pub async fn show_card(
@@ -386,15 +413,36 @@ pub async fn show_card(
     store: &Store,
     slot: Slot,
 ) {
+    show_card_with(bot, chat, msg_id, lang, store, slot, None).await;
+}
+
+/// Карточка слота; `notice` — строка над ней (например, о неудачной записи).
+async fn show_card_with(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+    notice: Option<String>,
+) {
     let mode = store.lang_mode();
-    edit_or_send(
-        bot,
-        chat,
-        msg_id,
-        slot_card(store, slot, mode, lang, now_epoch()),
-        card_menu(store, slot, mode, lang),
-    )
-    .await;
+    let text = with_notice(notice, slot_card(store, slot, mode, lang, now_epoch()));
+    edit_or_send(bot, chat, msg_id, text, card_menu(store, slot, mode, lang)).await;
+}
+
+/// Карточка после изменения: при неудачной записи — с предупреждением сверху.
+async fn show_card_after(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    slot: Slot,
+    ok: bool,
+) {
+    let notice = (!ok).then(|| i18n::text_change_failed(lang));
+    show_card_with(bot, chat, msg_id, lang, store, slot, notice).await;
 }
 
 /// Язык `l` скрыт режимом одного языка (кнопка устарела).
@@ -495,7 +543,7 @@ pub async fn text_input(
         .reply_markup(confirm_menu(lang))
         .await;
     match sent {
-        Ok(_) => {
+        Ok(sent) => {
             // Живая клавиатура теперь у предпросмотра — у вопроса её снимаем.
             let _ = bot
                 .edit_message_reply_markup(chat, prompt)
@@ -505,6 +553,7 @@ pub async fn text_input(
                 slot,
                 lang: l,
                 html,
+                preview: sent.id,
             }
         }
         Err(e) => {
@@ -512,6 +561,33 @@ pub async fn text_input(
             ask_again(i18n::text_preview_failed(lang)).await;
             waiting
         }
+    }
+}
+
+/// Решение по кнопке предпросмотра («Сохранить» / «Заново»).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// Кнопка нажата на текущем предпросмотре: его текст.
+    Commit {
+        slot: Slot,
+        lang: Lang,
+        html: String,
+    },
+    /// Диалог закрыт (перезапуск, другое сообщение) или нажат старый
+    /// предпросмотр — ничего не сохраняем.
+    Stale,
+}
+
+/// Чей предпросмотр нажат: текущего (`ConfirmText` с тем же сообщением) или устаревшего.
+pub fn confirm_of(state: State, pressed: MessageId) -> Confirm {
+    match state {
+        State::ConfirmText {
+            slot,
+            lang,
+            html,
+            preview,
+        } if preview == pressed => Confirm::Commit { slot, lang, html },
+        _ => Confirm::Stale,
     }
 }
 
@@ -525,23 +601,19 @@ pub async fn save(
     uid: i64,
     state: State,
 ) {
-    let State::ConfirmText {
+    let Confirm::Commit {
         slot,
         lang: l,
         html,
-    } = state
+    } = confirm_of(state, msg_id)
     else {
-        show_list(bot, chat, msg_id, lang, store).await;
+        let notice = Some(i18n::text_preview_stale(lang));
+        show_list_with(bot, chat, msg_id, lang, store, notice).await;
         return;
     };
     if !store.set_text(slot, l, &html) {
-        let mode = store.lang_mode();
-        let text = format!(
-            "{}\n\n{}",
-            i18n::text_save_failed(lang),
-            slot_card(store, slot, mode, lang, now_epoch())
-        );
-        edit_or_send(bot, chat, msg_id, text, card_menu(store, slot, mode, lang)).await;
+        let notice = Some(i18n::text_save_failed(lang));
+        show_card_with(bot, chat, msg_id, lang, store, slot, notice).await;
         return;
     }
     store.log_event(
@@ -563,8 +635,9 @@ pub async fn redo(
     store: &Store,
     state: State,
 ) -> State {
-    let State::ConfirmText { slot, lang: l, .. } = state else {
-        show_list(bot, chat, msg_id, lang, store).await;
+    let Confirm::Commit { slot, lang: l, .. } = confirm_of(state, msg_id) else {
+        let notice = Some(i18n::text_preview_stale(lang));
+        show_list_with(bot, chat, msg_id, lang, store, notice).await;
         return State::Idle;
     };
     ask_text(bot, chat, msg_id, lang, store, slot, l).await
@@ -654,7 +727,8 @@ pub async fn reset(
     uid: i64,
     slot: Slot,
 ) {
-    if store.clear_text(slot) {
+    let ok = store.clear_text(slot);
+    if ok {
         store.log_event(
             now_epoch(),
             EventKind::TextClear,
@@ -663,15 +737,15 @@ pub async fn reset(
             Some(slot.key()),
         );
     }
-    show_card(bot, chat, msg_id, lang, store, slot).await;
+    show_card_after(bot, chat, msg_id, lang, store, slot, ok).await;
 }
 
 /// «👥 Аудитория»: следующая по кругу.
 pub async fn cycle_audience(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
     let mut meta = store.motd_meta();
     meta.audience = meta.audience.next();
-    store.set_motd_meta(&meta);
-    show_card(bot, chat, msg_id, lang, store, Slot::Motd).await;
+    let ok = store.set_motd_meta(&meta);
+    show_card_after(bot, chat, msg_id, lang, store, Slot::Motd, ok).await;
 }
 
 /// «⏱ Срок»: просим срок объявления.
@@ -700,8 +774,8 @@ pub async fn motd_expiry_input(
         Some(at) => {
             let mut meta = store.motd_meta();
             meta.expires_at = Some(at);
-            store.set_motd_meta(&meta);
-            show_card(bot, chat, prompt, lang, store, Slot::Motd).await;
+            let ok = store.set_motd_meta(&meta);
+            show_card_after(bot, chat, prompt, lang, store, Slot::Motd, ok).await;
             State::Idle
         }
         None => {
@@ -726,8 +800,8 @@ pub async fn clear_motd_expiry(
 ) {
     let mut meta = store.motd_meta();
     meta.expires_at = None;
-    store.set_motd_meta(&meta);
-    show_card(bot, chat, msg_id, lang, store, Slot::Motd).await;
+    let ok = store.set_motd_meta(&meta);
+    show_card_after(bot, chat, msg_id, lang, store, Slot::Motd, ok).await;
 }
 
 #[cfg(test)]
@@ -896,6 +970,32 @@ mod tests {
         );
         let date = fmt_date(now + 30 * 86_400);
         assert!(p.ends_with(&format!("Ann&lt; 3 {date} AmneziaWG")), "{p}");
+    }
+
+    #[test]
+    fn confirm_decision_checks_state_and_preview() {
+        let st = || State::ConfirmText {
+            slot: Slot::Help,
+            lang: Lang::En,
+            html: "x".into(),
+            preview: MessageId(5),
+        };
+        assert_eq!(
+            confirm_of(st(), MessageId(5)),
+            Confirm::Commit {
+                slot: Slot::Help,
+                lang: Lang::En,
+                html: "x".into()
+            }
+        );
+        assert_eq!(confirm_of(st(), MessageId(6)), Confirm::Stale);
+        assert_eq!(confirm_of(State::Idle, MessageId(5)), Confirm::Stale);
+        let waiting = State::AwaitingText {
+            slot: Slot::Help,
+            lang: Lang::En,
+            prompt: MessageId(5),
+        };
+        assert_eq!(confirm_of(waiting, MessageId(5)), Confirm::Stale);
     }
 
     #[test]
