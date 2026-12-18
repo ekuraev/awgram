@@ -1009,7 +1009,8 @@ fn may_edit_expiry(role: &Role, settings: &Store, name: &str) -> bool {
 /// диспатча, и забытый guard в новом Action ничем не ловился).
 fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
     use Action::*;
-    if *role == Role::Denied {
+    // Роль User до задачи 4 закрыта так же, как Denied.
+    if matches!(role, Role::Denied | Role::User) {
         return false;
     }
     match action {
@@ -1509,7 +1510,7 @@ async fn message_handler(
 
     let uid = user_id_of_msg(&msg).unwrap_or(0);
     let role = resolve_role(uid, &cfg.admin_ids, &settings);
-    if role == Role::Denied {
+    if matches!(role, Role::Denied | Role::User) {
         tracing::warn!(user_id = uid, "отклонён доступ (message)");
         let lang = settings.lang(uid);
         bot.send_message(msg.chat.id, i18n::access_denied(lang))
@@ -3259,7 +3260,7 @@ async fn callback_handler(
 
     let uid = user_id_of_cb(&q);
     let role = resolve_role(uid, &cfg.admin_ids, &settings);
-    if role == Role::Denied {
+    if matches!(role, Role::Denied | Role::User) {
         tracing::warn!(user_id = uid, "отклонён доступ (callback)");
         return Ok(());
     }

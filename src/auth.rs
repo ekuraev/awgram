@@ -10,6 +10,9 @@ pub enum Role {
     Owner,
     /// CRUD клиентов только внутри перечисленных групп (id, сортировка по имени).
     GroupAdmin(Vec<i64>),
+    /// Самообслуживание: строка в `users`; видит только свои конфиги
+    /// (владение проверяется отдельно, по `client_owner`).
+    User,
     /// Не владелец и не групповой админ.
     Denied,
 }
@@ -25,7 +28,7 @@ impl Role {
         match self {
             Role::Owner => true,
             Role::GroupAdmin(groups) => group.is_some_and(|g| groups.contains(&g)),
-            Role::Denied => false,
+            Role::User | Role::Denied => false,
         }
     }
 }
@@ -35,10 +38,12 @@ pub fn resolve_role(user_id: i64, admin_ids: &[i64], store: &Store) -> Role {
         return Role::Owner;
     }
     let groups = store.admin_group_ids(user_id);
-    if groups.is_empty() {
-        Role::Denied
-    } else {
+    if !groups.is_empty() {
         Role::GroupAdmin(groups)
+    } else if store.user(user_id).is_some() {
+        Role::User
+    } else {
+        Role::Denied
     }
 }
 
@@ -91,5 +96,34 @@ mod tests {
         assert!(!ga.can_see_client(Some(3)));
         assert!(!ga.can_see_client(None)); // клиенты без группы админу не видны
         assert!(!Role::Denied.can_see_client(None));
+    }
+
+    #[test]
+    fn user_from_db() {
+        let store = Store::open_in_memory();
+        store.add_user(42, "Bob", None, 111, 10);
+        assert_eq!(resolve_role(42, &[111], &store), Role::User);
+    }
+
+    #[test]
+    fn group_admin_precedes_user() {
+        let store = Store::open_in_memory();
+        let g = store.create_group("g", 0).unwrap();
+        store.add_group_admin(g, 42, 1, 10);
+        store.add_user(42, "Bob", None, 111, 10);
+        assert_eq!(resolve_role(42, &[111], &store), Role::GroupAdmin(vec![g]));
+    }
+
+    #[test]
+    fn owner_precedes_user() {
+        let store = Store::open_in_memory();
+        store.add_user(111, "Boss", None, 111, 10);
+        assert_eq!(resolve_role(111, &[111], &store), Role::Owner);
+    }
+
+    #[test]
+    fn user_sees_no_clients_by_scope() {
+        assert!(!Role::User.can_see_client(None));
+        assert!(!Role::User.can_see_client(Some(1)));
     }
 }
