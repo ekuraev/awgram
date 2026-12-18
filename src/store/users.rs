@@ -34,6 +34,8 @@ pub enum UserAdd {
     Added(UserRow),
     /// Пользователь уже есть — вернулась существующая строка.
     Exists(UserRow),
+    /// Ошибка БД или не нашлось свободного префикса за 50 попыток (залогировано).
+    Failed,
 }
 
 #[derive(Debug, PartialEq)]
@@ -115,9 +117,7 @@ fn insert_user(
 
 impl Store {
     /// Добавляет пользователя с новым уникальным префиксом. Ошибка БД (в
-    /// т.ч. исчерпание 50 попыток подбора префикса — практически
-    /// невозможно) — паника: вариантов результата для неё нет, а молча
-    /// «потерять» пользователя хуже.
+    /// т.ч. исчерпание 50 попыток подбора префикса) → `UserAdd::Failed`.
     pub fn add_user(
         &self,
         user_id: i64,
@@ -138,7 +138,7 @@ impl Store {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(error = %e, user_id, "не удалось добавить пользователя");
-                panic!("не удалось добавить пользователя: {e}");
+                UserAdd::Failed
             }
         }
     }
@@ -573,6 +573,20 @@ mod tests {
         ));
         assert_eq!(s.revoke_user_invites(), 1);
         assert_eq!(s.active_user_invites(1003), 0);
+    }
+
+    #[test]
+    fn add_user_failed_on_db_error_and_invite_stays_unspent() {
+        let s = Store::open_in_memory();
+        let t = s.create_user_invite(1, 1000).unwrap();
+        s.with_conn(|c| c.execute_batch("DROP TABLE users"))
+            .unwrap();
+        assert_eq!(s.add_user(10, "Ivan", None, 1, 100), UserAdd::Failed);
+        assert_eq!(
+            s.use_user_invite(&t, 20, "Ivan", None, 1001),
+            UserInviteUse::Invalid
+        );
+        assert_eq!(s.active_user_invites(1001), 1);
     }
 
     #[test]
