@@ -3122,7 +3122,7 @@ pub fn btn_my_configs(lang: Lang) -> String {
     .to_string()
 }
 pub fn btn_help(lang: Lang) -> String {
-    pick(lang, "❓ Помощь", "❓ Help")
+    pick(lang, "ℹ️ Помощь", "ℹ️ Help")
 }
 /// Абзац объявления; `text` — уже готовый (экранированный) HTML.
 pub fn motd_block(text: &str) -> String {
@@ -4496,6 +4496,8 @@ mod tests {
         assert_eq!(motd_block("Работы"), "📢 Работы");
         for l in [Lang::Ru, Lang::En] {
             assert!(!btn_help(l).is_empty());
+            // Кнопка помощи и название слота «Помощь» — с одним значком.
+            assert_eq!(btn_help(l), slot_title(l, crate::texts::Slot::Help));
             assert!(!help_screen(l, None, Some("@h")).is_empty());
         }
         assert!(help_screen(Lang::Ru, Some("Правила"), Some("@h")).starts_with("Правила"));

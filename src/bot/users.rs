@@ -199,6 +199,8 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
     let user = store.user(uid);
     let (support, renew) =
         texts::support_and_renew(store, lang, user.as_ref().and_then(|u| u.expires_at));
+    // Без строки в users продлевать нечего: приписки о продлении нет.
+    let renew = renew.filter(|_| user.is_some());
     let expired = || {
         (
             i18n::my_expired(lang, support.as_deref(), renew.as_deref()),
@@ -1410,9 +1412,9 @@ mod tests {
             text.ends_with(&format!("\n\nДо {}", i18n::fmt_date(100))),
             "{text}"
         );
-        // без строки в users — слово вместо даты
+        // без строки в users продлевать нечего — приписки нет, поддержка есть
         let (text, _) = my_screen(Lang::Ru, &store, 6, 200);
-        assert!(text.ends_with("\n\nДо бессрочно"), "{text}");
+        assert_eq!(text, i18n::my_expired(Lang::Ru, Some("@help"), None));
     }
     #[test]
     fn my_screen_text_has_service_line_only_when_set() {

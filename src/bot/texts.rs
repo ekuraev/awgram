@@ -164,15 +164,31 @@ pub fn slot_summary(store: &Store, slot: Slot, mode: LangMode, lang: Lang, now: 
             None => i18n::text_unset(lang),
         }
     } else {
-        let set: Vec<&str> = [(Lang::Ru, &ru), (Lang::En, &en)]
-            .into_iter()
-            .filter(|(_, t)| t.is_some())
-            .map(|(l, _)| lang_code(l))
-            .collect();
-        if set.is_empty() {
-            i18n::text_unset(lang)
-        } else {
-            let mut parts = vec![set.join(", ")];
+        let langs = match mode.forced() {
+            // Один язык: задан ли текст для людей, как на карточке. Задан
+            // только скрытый — люди видят его, строка так и говорит.
+            Some(l) => texts::pick(l, ru.as_deref(), en.as_deref()).map(|(_, shown)| {
+                if shown == l {
+                    lang_code(l).to_string()
+                } else {
+                    format!(
+                        "{}: {}",
+                        lang_code(l),
+                        i18n::text_lang_unset(lang, Some(shown))
+                    )
+                }
+            }),
+            None => {
+                let set: Vec<&str> = [(Lang::Ru, &ru), (Lang::En, &en)]
+                    .into_iter()
+                    .filter(|(_, t)| t.is_some())
+                    .map(|(l, _)| lang_code(l))
+                    .collect();
+                (!set.is_empty()).then(|| set.join(", "))
+            }
+        };
+        if let Some(langs) = langs {
+            let mut parts = vec![langs];
             if slot == Slot::Motd {
                 let meta = store.motd_meta();
                 if meta.expires_at.is_some() {
@@ -184,6 +200,8 @@ pub fn slot_summary(store: &Store, slot: Slot, mode: LangMode, lang: Lang, now: 
                 ));
             }
             parts.join(" · ")
+        } else {
+            i18n::text_unset(lang)
         }
     };
     format!("{title} — {state}")
@@ -1250,6 +1268,24 @@ mod tests {
     }
 
     #[test]
+    fn message_to_html_accepts_pre_language_expandable_quote_and_spoiler() {
+        use teloxide::types::MessageEntityKind;
+        // Формы, которые выдаёт рендер teloxide: проверка их принимает.
+        let text = "fn x\nquote\nhidden";
+        let e = [
+            MessageEntity::pre(Some("rust".into()), 0, 4),
+            MessageEntity::new(MessageEntityKind::ExpandableBlockquote, 5, 5),
+            MessageEntity::spoiler(11, 6),
+        ];
+        assert_eq!(
+            message_to_html(Slot::Help, text, &e).as_deref(),
+            Ok("<pre><code class=\"language-rust\">fn x</code></pre>\n\
+                <blockquote expandable>quote</blockquote>\n\
+                <tg-spoiler>hidden</tg-spoiler>")
+        );
+    }
+
+    #[test]
     fn message_to_html_plain_slot_drops_formatting() {
         let e = [MessageEntity::bold(0, 4)];
         assert_eq!(
@@ -1369,6 +1405,40 @@ mod tests {
         assert!(m.contains("групповые админы"), "{m}");
         let expired = slot_summary(&s, Slot::Motd, LangMode::Both, Lang::Ru, 200);
         assert!(expired.contains("истекло"), "{expired}");
+    }
+
+    #[test]
+    fn slot_summary_single_language_mode() {
+        let s = store();
+        let line = |mode| slot_summary(&s, Slot::Welcome, mode, Lang::Ru, 100);
+        assert!(
+            line(LangMode::En).ends_with("— не задано"),
+            "{}",
+            line(LangMode::En)
+        );
+        // Задан только скрытый язык: люди видят его — строка так и говорит.
+        s.set_text(Slot::Welcome, Lang::Ru, "x");
+        assert!(
+            line(LangMode::Ru).ends_with("— ru"),
+            "{}",
+            line(LangMode::Ru)
+        );
+        assert!(
+            line(LangMode::En).ends_with("— en: не задан (показывается ru)"),
+            "{}",
+            line(LangMode::En)
+        );
+        s.set_text(Slot::Welcome, Lang::En, "x");
+        assert!(
+            line(LangMode::En).ends_with("— en"),
+            "{}",
+            line(LangMode::En)
+        );
+        assert!(line(LangMode::Both).ends_with("— ru, en"));
+        // У объявления — та же строка языка и его параметры.
+        s.set_text(Slot::Motd, Lang::En, "m");
+        let m = slot_summary(&s, Slot::Motd, LangMode::Ru, Lang::Ru, 100);
+        assert!(m.contains("— ru: не задан (показывается en) · 👥"), "{m}");
     }
 
     #[test]
