@@ -476,6 +476,10 @@ pub fn event_label(lang: Lang, kind: &str) -> String {
         (Lang::En, "rename") => "✏️ renamed",
         (Lang::Ru, "expiry") => "⏳ срок изменён",
         (Lang::En, "expiry") => "⏳ expiry changed",
+        (Lang::Ru, "user_assign") => "👤 передан пользователю",
+        (Lang::En, "user_assign") => "👤 handed to a user",
+        (Lang::Ru, "user_unassign") => "↩️ забран у пользователя",
+        (Lang::En, "user_unassign") => "↩️ taken back from a user",
         _ => return kind.to_string(),
     }
     .to_string()
@@ -3775,6 +3779,21 @@ pub fn users_expiry_resumed(lang: Lang) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_label_covers_client_history_user_kinds() {
+        // В историю клиента из user_* попадают только передача и возврат
+        // (у остальных событий нет клиента).
+        for kind in ["user_assign", "user_unassign"] {
+            for lang in [Lang::Ru, Lang::En] {
+                assert_ne!(event_label(lang, kind), kind, "{kind} без подписи");
+            }
+        }
+        assert_ne!(
+            event_label(Lang::Ru, "user_assign"),
+            event_label(Lang::En, "user_assign")
+        );
+    }
 
     #[test]
     fn user_add_texts_escape_names() {
