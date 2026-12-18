@@ -981,12 +981,16 @@ exit 1
             .unwrap()
             .to_string();
         store.add_user(42, "Ann", None, 1, 10);
+        // Имя бандла — метка времени с точностью до секунды (суффикс заглушки
+        // через $RANDOM в dash пуст): без зазора второй бандл перезапишет первый.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let c = create(&vpn, &store, BackupKind::Manual, None, None, true, 7)
             .await
             .unwrap();
         let ts = crate::backup::format::ts_from_bundle_name(&c.row.name)
             .unwrap()
             .to_string();
+        assert_ne!(ts, empty_ts);
         assert!(!store.users_expiry_hold());
 
         // только AWG — БД не тронута, стопа нет
