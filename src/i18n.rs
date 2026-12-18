@@ -3469,9 +3469,127 @@ pub fn ask_user_default_limit(lang: Lang) -> String {
     )
 }
 
+// --- добавление пользователей ---
+pub fn btn_pick_users(lang: Lang) -> String {
+    pick(lang, "👤 Выбрать людей", "👤 Pick people")
+}
+pub fn btn_pick_cancel(lang: Lang) -> String {
+    pick(lang, "❌ Отмена", "❌ Cancel")
+}
+pub fn user_pick_prompt(lang: Lang) -> String {
+    pick(
+        lang,
+        "Нажмите «👤 Выбрать людей» под полем ввода и отметьте до 10 человек.",
+        "Tap «👤 Pick people» below the input field and select up to 10 people.",
+    )
+}
+pub fn user_pick_cancelled(lang: Lang) -> String {
+    pick(lang, "Добавление отменено.", "Adding cancelled.")
+}
+fn names_line(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| html_escape(n))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+pub fn pick_added(lang: Lang, names: &[String]) -> String {
+    let n = names_line(names);
+    match lang {
+        Lang::Ru => format!("✅ Добавлены: {n}"),
+        Lang::En => format!("✅ Added: {n}"),
+    }
+}
+pub fn pick_existed(lang: Lang, names: &[String]) -> String {
+    let n = names_line(names);
+    match lang {
+        Lang::Ru => format!("ℹ️ Уже были: {n}"),
+        Lang::En => format!("ℹ️ Already users: {n}"),
+    }
+}
+pub fn pick_owners_skipped(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::Ru => format!("ℹ️ Владельцы пропущены: {count}"),
+        Lang::En => format!("ℹ️ Owners skipped: {count}"),
+    }
+}
+pub fn pick_failed(lang: Lang, names: &[String]) -> String {
+    let n = names_line(names);
+    match lang {
+        Lang::Ru => format!("⚠️ Не удалось добавить: {n}"),
+        Lang::En => format!("⚠️ Could not add: {n}"),
+    }
+}
+/// Новичок ещё не писал боту — Telegram не даёт написать ему первым.
+pub fn user_not_started(lang: Lang, name: &str, bot: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("📨 {n} ещё не открывал бота — попросите открыть: https://t.me/{bot}"),
+        Lang::En => {
+            format!("📨 {n} hasn't opened the bot yet — ask them to open: https://t.me/{bot}")
+        }
+    }
+}
+/// Приветствие новому пользователю (перед экраном «Мои конфиги»).
+pub fn user_welcome(lang: Lang) -> String {
+    pick(
+        lang,
+        "👋 Вам открыт доступ к VPN. Здесь можно выпускать свои конфиги.",
+        "👋 You now have VPN access. You can issue your own configs here.",
+    )
+}
+pub fn user_invite_text(lang: Lang, url: &str, hours: i64) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "🔗 Одноразовая ссылка-приглашение (действует {hours} ч):\n<code>{url}</code>\nПерешлите её человеку — по ней он станет пользователем."
+        ),
+        Lang::En => format!(
+            "🔗 One-time invite link (valid for {hours} h):\n<code>{url}</code>\nForward it to the person — it makes them a user."
+        ),
+    }
+}
+pub fn user_invites_revoked(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::Ru => format!("🚫 Отозвано ссылок: {count}."),
+        Lang::En => format!("🚫 Links revoked: {count}."),
+    }
+}
+/// Уведомление владельцу: человек стал пользователем по ссылке.
+pub fn owner_user_joined(lang: Lang, label: &str) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!("ℹ️ По ссылке-приглашению добавлен пользователь <b>{n}</b>."),
+        Lang::En => format!("ℹ️ User <b>{n}</b> joined via invite link."),
+    }
+}
+pub fn btn_user_open_card(lang: Lang) -> String {
+    pick(lang, "👤 Открыть карточку", "👤 Open card")
+}
+pub fn user_invite_owner(lang: Lang) -> String {
+    pick(
+        lang,
+        "Вы владелец — ссылка не нужна.",
+        "You are an owner — no link needed.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_add_texts_escape_names() {
+        let names = vec!["a<b".to_string(), "c".to_string()];
+        for lang in [Lang::Ru, Lang::En] {
+            assert!(pick_added(lang, &names).contains("a&lt;b, c"));
+            assert!(pick_existed(lang, &names).contains("a&lt;b"));
+            assert!(pick_failed(lang, &names).contains("a&lt;b"));
+            assert!(owner_user_joined(lang, "a<b").contains("a&lt;b"));
+            let hint = user_not_started(lang, "a<b", "mybot");
+            assert!(hint.contains("a&lt;b") && hint.contains("https://t.me/mybot"));
+        }
+        assert!(user_not_started(Lang::Ru, "x", "b").contains("ещё не открывал бота"));
+    }
 
     #[test]
     fn my_texts_escape_names_and_skip_unknown_lines() {

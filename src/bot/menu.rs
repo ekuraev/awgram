@@ -1,4 +1,7 @@
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+use teloxide::types::{
+    ButtonRequest, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+    KeyboardButtonRequestUsers, KeyboardMarkup, RequestId,
+};
 
 use crate::backup::Key;
 use crate::i18n::{self, Lang};
@@ -88,6 +91,39 @@ pub fn users_menu(
     }
     kb.push(vec![cb(&i18n::btn_back(lang), "menu")]);
     InlineKeyboardMarkup::new(kb)
+}
+
+/// Reply-клавиатура выбора людей из Telegram (до 10, без ботов) и «Отмена».
+pub fn user_pick_keyboard(lang: Lang) -> KeyboardMarkup {
+    let request =
+        KeyboardButtonRequestUsers::new(RequestId(crate::bot::users::USER_PICK_REQUEST_ID))
+            .user_is_bot(false)
+            .max_quantity(10)
+            .request_name()
+            .request_username();
+    KeyboardMarkup::new(vec![
+        vec![KeyboardButton::new(i18n::btn_pick_users(lang))
+            .request(ButtonRequest::RequestUsers(request))],
+        vec![KeyboardButton::new(i18n::btn_pick_cancel(lang))],
+    ])
+    .resize_keyboard()
+    .one_time_keyboard()
+}
+
+/// Ссылка-приглашение пользователя: отозвать все или назад в список.
+pub fn user_invite_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(&i18n::btn_user_invites_revoke(lang), "u:invrev")],
+        vec![cb(&i18n::btn_history_back(lang), "users")],
+    ])
+}
+
+/// Под уведомлением владельцу о новом пользователе по ссылке.
+pub fn user_joined_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(
+        &i18n::btn_user_open_card(lang),
+        &format!("u:card:{uid}"),
+    )]])
 }
 
 pub fn user_card_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
@@ -2714,6 +2750,34 @@ mod tests {
         let all = all_callback_data(&users_menu(Lang::Ru, &[], 0, 1, true, true));
         assert!(all.contains(&"u:invrev".to_string()));
         assert!(all.contains(&"u:resume".to_string()));
+    }
+
+    #[test]
+    fn pick_keyboard_requests_up_to_ten_non_bots() {
+        let kb = user_pick_keyboard(Lang::Ru);
+        let json = serde_json::to_value(&kb).unwrap();
+        let req = &json["keyboard"][0][0]["request_users"];
+        assert_eq!(
+            req["request_id"],
+            crate::bot::users::USER_PICK_REQUEST_ID,
+            "{json}"
+        );
+        assert_eq!(req["max_quantity"], 10, "{json}");
+        assert_eq!(req["user_is_bot"], false, "{json}");
+        assert_eq!(req["request_name"], true, "{json}");
+        assert_eq!(req["request_username"], true, "{json}");
+        assert_eq!(
+            json["keyboard"][1][0]["text"],
+            i18n::btn_pick_cancel(Lang::Ru)
+        );
+        assert_eq!(json["resize_keyboard"], true);
+        assert_eq!(json["one_time_keyboard"], true);
+    }
+
+    #[test]
+    fn user_joined_menu_opens_card() {
+        let data = all_callback_data(&user_joined_menu(Lang::Ru, 77));
+        assert_eq!(data, vec!["u:card:77"]);
     }
 
     #[test]

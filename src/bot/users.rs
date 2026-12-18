@@ -3,13 +3,13 @@
 //! `Bot`, под замком ростера; диспатч кнопок — в `handlers`.
 
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardMarkup, MessageId, ParseMode};
+use teloxide::types::{InlineKeyboardMarkup, KeyboardRemove, MessageId, ParseMode, UsersShared};
 
 use crate::bot::handlers::{edit_or_send, now_epoch, progress};
 use crate::bot::{menu, render};
 use crate::error::Error;
 use crate::i18n::{self, Lang};
-use crate::store::{EventKind, Store, UserRow};
+use crate::store::{EventKind, Store, UserAdd, UserInviteUse, UserRow};
 use crate::vpn::model::AddResult;
 use crate::vpn::validate::{extend_deadline, user_config_name, USER_LABEL_MAX};
 use crate::vpn::Vpn;
@@ -467,15 +467,15 @@ pub fn apply_expiry(current: Option<i64>, change: ExpiryChange, now: i64) -> Opt
     }
 }
 
-async fn render_users(
-    bot: &Bot,
-    chat: ChatId,
-    msg_id: MessageId,
+/// Текст и клавиатура списка пользователей (страница `page`, итог `note`
+/// сверху) — без `Bot`, для тестов.
+fn users_screen(
     lang: Lang,
     store: &Store,
     page: usize,
     note: Option<String>,
-) {
+    now: i64,
+) -> (String, InlineKeyboardMarkup) {
     let users = store.list_users();
     let pages = users.len().div_ceil(USERS_PER_PAGE).max(1);
     let page = page.min(pages - 1);
@@ -505,9 +505,22 @@ async fn render_users(
         &rows,
         page,
         pages,
-        store.active_user_invites(now_epoch()) > 0,
+        store.active_user_invites(now) > 0,
         store.users_expiry_hold(),
     );
+    (text, kb)
+}
+
+async fn render_users(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    page: usize,
+    note: Option<String>,
+) {
+    let (text, kb) = users_screen(lang, store, page, note, now_epoch());
     edit_or_send(bot, chat, msg_id, text, kb).await;
 }
 
@@ -766,6 +779,307 @@ pub async fn delete_user(
                 menu::user_card_menu(lang, uid),
             )
             .await;
+        }
+    }
+}
+
+// ---- добавление: выбор из Telegram и ссылка-приглашение ----
+
+/// `request_id` кнопки выбора людей: `users_shared` с другим id — не ответ
+/// на наш запрос.
+pub const USER_PICK_REQUEST_ID: i32 = 1;
+
+/// Итог разбора выбранных в Telegram людей — чистая функция для тестов.
+#[derive(Debug, Default)]
+pub struct PickOutcome {
+    pub added: Vec<UserRow>,
+    pub existed: Vec<UserRow>,
+    pub owners: Vec<i64>,
+    /// Не записались (ошибка БД) — имена для итога.
+    pub failed: Vec<String>,
+}
+
+/// Владельцы пропускаются, уже существующие не трогаются, остальные
+/// создаются с лимитом по умолчанию и без срока (событие `UserAdd` на
+/// каждого).
+pub fn apply_picked(
+    store: &Store,
+    admin_ids: &[i64],
+    picked: &[(i64, String, Option<String>)],
+    by: i64,
+    now: i64,
+) -> PickOutcome {
+    let mut out = PickOutcome::default();
+    for (id, name, username) in picked {
+        if admin_ids.contains(id) {
+            out.owners.push(*id);
+            continue;
+        }
+        match store.add_user(*id, name, username.as_deref(), by, now) {
+            UserAdd::Added(u) => {
+                store.log_event(
+                    now,
+                    EventKind::UserAdd,
+                    None,
+                    Some(by),
+                    Some(&format!("user={id} via=pick")),
+                );
+                out.added.push(u);
+            }
+            UserAdd::Exists(u) => out.existed.push(u),
+            UserAdd::Failed => out.failed.push(if name.trim().is_empty() {
+                format!("ID {id}")
+            } else {
+                name.clone()
+            }),
+        }
+    }
+    out
+}
+
+/// `users_shared` принимается только от владельца, который сейчас выбирает
+/// людей, и только в ответ на нашу кнопку — иначе это путь в обход прав.
+pub fn accept_shared(owner: bool, awaiting_pick: bool, request_id: i32) -> bool {
+    owner && awaiting_pick && request_id == USER_PICK_REQUEST_ID
+}
+
+/// «➕ Добавить»: reply-клавиатуру правкой не повесить — уходит новым
+/// сообщением, его id становится `prompt` диалога. `None` — не отправилось.
+pub async fn start_pick(bot: &Bot, chat: ChatId, lang: Lang) -> Option<MessageId> {
+    bot.send_message(chat, i18n::user_pick_prompt(lang))
+        .reply_markup(menu::user_pick_keyboard(lang))
+        .await
+        .map(|m| m.id)
+        .inspect_err(|e| tracing::error!(error = %e, "не удалось показать выбор людей"))
+        .ok()
+}
+
+/// Убирает reply-клавиатуру сообщением `text`; его id — под следующий экран.
+async fn close_pick(bot: &Bot, chat: ChatId, text: &str) -> Option<MessageId> {
+    bot.send_message(chat, render::pad_width(text))
+        .reply_markup(KeyboardRemove::new())
+        .parse_mode(ParseMode::Html)
+        .await
+        .map(|m| m.id)
+        .inspect_err(|e| tracing::error!(error = %e, "не удалось убрать клавиатуру выбора"))
+        .ok()
+}
+
+/// «Отмена» (или любой текст) во время выбора: клавиатура прочь, список.
+pub async fn cancel_pick(bot: &Bot, chat: ChatId, lang: Lang, store: &Store) {
+    if let Some(id) = close_pick(bot, chat, &i18n::user_pick_cancelled(lang)).await {
+        render_users(bot, chat, id, lang, store, 0, None).await;
+    }
+}
+
+/// Люди выбраны: добавить, поприветствовать новичков (кто ещё не открывал
+/// бота — подсказка владельцу со ссылкой), убрать клавиатуру и показать
+/// итог над карточкой (один добавленный) или списком.
+pub async fn finish_pick(
+    bot: &Bot,
+    chat: ChatId,
+    lang: Lang,
+    store: &Store,
+    admin_ids: &[i64],
+    actor: i64,
+    shared: &UsersShared,
+) {
+    let picked: Vec<(i64, String, Option<String>)> = shared
+        .users
+        .iter()
+        .map(|u| {
+            let name = [u.first_name.as_deref(), u.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (u.user_id.0 as i64, name, u.username.clone())
+        })
+        .collect();
+    let out = apply_picked(store, admin_ids, &picked, actor, now_epoch());
+
+    let mut not_started = Vec::new();
+    for u in &out.added {
+        let ulang = store.lang(u.user_id);
+        let to = ChatId(u.user_id);
+        match bot.send_message(to, i18n::user_welcome(ulang)).await {
+            Ok(_) => show_my_configs(bot, to, None, ulang, store, u.user_id).await,
+            Err(e) => {
+                tracing::info!(error = %e, user_id = u.user_id, "новичку не написать — бот ещё не открыт");
+                not_started.push(i18n::user_label(u));
+            }
+        }
+    }
+
+    let labels = |rows: &[UserRow]| rows.iter().map(i18n::user_label).collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    if !out.added.is_empty() {
+        lines.push(i18n::pick_added(lang, &labels(&out.added)));
+    }
+    if !out.existed.is_empty() {
+        lines.push(i18n::pick_existed(lang, &labels(&out.existed)));
+    }
+    if !out.owners.is_empty() {
+        lines.push(i18n::pick_owners_skipped(lang, out.owners.len()));
+    }
+    if !out.failed.is_empty() {
+        lines.push(i18n::pick_failed(lang, &out.failed));
+    }
+    if !not_started.is_empty() {
+        let me = bot.get_me().await.ok();
+        let bot_name = me.and_then(|m| m.username.clone()).unwrap_or_default();
+        for name in &not_started {
+            lines.push(i18n::user_not_started(lang, name, &bot_name));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(i18n::user_pick_cancelled(lang));
+    }
+    let summary = lines.join("\n");
+
+    let Some(id) = close_pick(bot, chat, &summary).await else {
+        return;
+    };
+    match out.added.as_slice() {
+        [one] => show_user_card(bot, chat, id, lang, store, one.user_id, Some(summary)).await,
+        _ => render_users(bot, chat, id, lang, store, 0, Some(summary)).await,
+    }
+}
+
+/// «🔗 Ссылка-приглашение»: новая одноразовая ссылка — прямо в сообщении
+/// раздела, оттуда её копируют.
+pub async fn create_invite(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    actor: i64,
+) {
+    let username = bot.get_me().await.ok().and_then(|m| m.username.clone());
+    let link = match username {
+        Some(u) => store.create_user_invite(actor, now_epoch()).map(|t| (u, t)),
+        None => None,
+    };
+    let Some((username, token)) = link else {
+        // Без имени бота или без записи в БД ссылки нет — честная ошибка
+        // вместо «успеха» с мёртвым токеном.
+        let err = Error::Telegram("invite".into());
+        render_users(
+            bot,
+            chat,
+            msg_id,
+            lang,
+            store,
+            0,
+            Some(i18n::error_text(lang, &err)),
+        )
+        .await;
+        return;
+    };
+    store.log_event(
+        now_epoch(),
+        EventKind::UserInviteCreate,
+        None,
+        Some(actor),
+        None,
+    );
+    let url = format!("https://t.me/{username}?start=usr_{token}");
+    let hours = crate::store::INVITE_TTL_SECS / 3600;
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        i18n::user_invite_text(lang, &url, hours),
+        menu::user_invite_menu(lang),
+    )
+    .await;
+}
+
+pub async fn revoke_invites(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    actor: i64,
+) {
+    let n = store.revoke_user_invites();
+    store.log_event(
+        now_epoch(),
+        EventKind::UserInviteRevoke,
+        None,
+        Some(actor),
+        Some(&format!("count={n}")),
+    );
+    let note = i18n::user_invites_revoked(lang, n);
+    render_users(bot, chat, msg_id, lang, store, 0, Some(note)).await;
+}
+
+/// Домашний экран пользователя после входа по ссылке; без выбранного
+/// языка — сначала выбор языка (после него пользователь попадёт сюда же).
+async fn user_home(bot: &Bot, chat: ChatId, store: &Store, uid: i64, welcome: bool) {
+    if !store.has_lang(uid) {
+        let _ = bot
+            .send_message(chat, i18n::choose_language())
+            .reply_markup(menu::language_select())
+            .await;
+        return;
+    }
+    let lang = store.lang(uid);
+    let note = welcome.then(|| i18n::user_welcome(lang));
+    render_my(bot, chat, None, lang, store, uid, note).await;
+}
+
+/// `/start usr_<token>` — до роль-гейта. Владельцу ссылка не нужна (токен не
+/// тратится); остальные становятся пользователями, владельцы получают
+/// уведомление с кнопкой карточки.
+#[allow(clippy::too_many_arguments)]
+pub async fn join_by_invite(
+    bot: &Bot,
+    chat: ChatId,
+    store: &Store,
+    admin_ids: &[i64],
+    uid: i64,
+    name: &str,
+    username: Option<&str>,
+    token: &str,
+) {
+    let lang = store.lang(uid);
+    if admin_ids.contains(&uid) {
+        let _ = bot.send_message(chat, i18n::user_invite_owner(lang)).await;
+        return;
+    }
+    match store.use_user_invite(token, uid, name, username, now_epoch()) {
+        UserInviteUse::Joined(u) => {
+            store.log_event(
+                now_epoch(),
+                EventKind::UserInviteUse,
+                None,
+                Some(uid),
+                Some(&format!("user={uid}")),
+            );
+            store.log_event(
+                now_epoch(),
+                EventKind::UserAdd,
+                None,
+                Some(uid),
+                Some(&format!("user={uid} via=invite")),
+            );
+            user_home(bot, chat, store, uid, true).await;
+            let label = i18n::user_label(&u);
+            for owner in admin_ids {
+                let olang = store.lang(*owner);
+                let _ = bot
+                    .send_message(ChatId(*owner), i18n::owner_user_joined(olang, &label))
+                    .reply_markup(menu::user_joined_menu(olang, uid))
+                    .parse_mode(ParseMode::Html)
+                    .await;
+            }
+        }
+        UserInviteUse::AlreadyUser(_) => user_home(bot, chat, store, uid, false).await,
+        UserInviteUse::Invalid => {
+            let _ = bot.send_message(chat, i18n::invite_invalid(lang)).await;
         }
     }
 }
@@ -1047,6 +1361,83 @@ esac
             Err(IssueError::Script(_))
         ));
         assert!(ran(&d, "removed-k7q-phone"), "созданный клиент откатан");
+    }
+
+    #[test]
+    fn apply_picked_sorts_people() {
+        let store = Store::open_in_memory();
+        store.add_user(10, "Old", None, 1, 5);
+        let picked = vec![
+            (1, "Owner".to_string(), None),
+            (10, "Old".to_string(), None),
+            (11, "Ann Lee".to_string(), Some("ann".to_string())),
+            (12, "Ben".to_string(), None),
+        ];
+        let out = apply_picked(&store, &[1], &picked, 1, 100);
+        assert_eq!(out.owners, vec![1]);
+        assert_eq!(
+            out.existed.iter().map(|u| u.user_id).collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert_eq!(
+            out.added.iter().map(|u| u.user_id).collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert!(out.failed.is_empty());
+        let ann = store.user(11).unwrap();
+        assert_eq!(ann.name, "Ann Lee");
+        assert_eq!(ann.username.as_deref(), Some("ann"));
+        assert_eq!(ann.added_by, 1);
+        for u in &out.added {
+            assert_eq!(u.max_configs, None, "лимит по умолчанию");
+            assert_eq!(u.expires_at, None, "без срока");
+        }
+        assert!(store.user(1).is_none(), "владелец не стал пользователем");
+        let user_adds = || {
+            store
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM events WHERE kind='user_add' AND actor=1
+                         AND details LIKE '%via=pick'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(user_adds(), 2, "событие на каждого добавленного");
+        let again = apply_picked(&store, &[1], &picked, 1, 200);
+        assert!(again.added.is_empty());
+        assert_eq!(again.existed.len(), 3);
+        assert_eq!(user_adds(), 2);
+    }
+
+    #[test]
+    fn shared_users_accepted_only_from_owner_awaiting_pick() {
+        let id = USER_PICK_REQUEST_ID;
+        assert!(accept_shared(true, true, id));
+        assert!(!accept_shared(false, true, id), "не владелец");
+        assert!(!accept_shared(true, false, id), "не ждём выбора");
+        assert!(!accept_shared(true, true, id + 1), "чужой request_id");
+    }
+
+    #[test]
+    fn users_menu_shows_revoke_only_with_active_invites() {
+        let store = Store::open_in_memory();
+        let has_revoke = |s: &Store, now: i64| {
+            let (_, kb) = users_screen(Lang::Ru, s, 0, None, now);
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text == i18n::btn_user_invites_revoke(Lang::Ru))
+        };
+        assert!(!has_revoke(&store, 100));
+        assert!(store.create_user_invite(1, 100).is_some());
+        assert!(has_revoke(&store, 100));
+        // истёкшая ссылка кнопку не держит
+        assert!(!has_revoke(&store, 100 + crate::store::INVITE_TTL_SECS));
+        assert_eq!(store.revoke_user_invites(), 1);
+        assert!(!has_revoke(&store, 100));
     }
 
     #[test]

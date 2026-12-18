@@ -1677,8 +1677,54 @@ async fn message_handler(
         return Ok(());
     }
 
+    // Приглашение в пользователи: /start usr_<token>. Тоже ДО роль-гейта —
+    // приглашённый пока Denied; владелец токен не тратит (см. join_by_invite).
+    if let Some(token) = msg
+        .text()
+        .and_then(|t| t.strip_prefix("/start usr_"))
+        .map(str::trim)
+    {
+        let Some(from) = msg.from.as_ref() else {
+            return Ok(());
+        };
+        users::join_by_invite(
+            &bot,
+            msg.chat.id,
+            &settings,
+            &cfg.admin_ids,
+            from.id.0 as i64,
+            &from.full_name(),
+            from.username.as_deref(),
+            token,
+        )
+        .await;
+        dialogue.update(State::Idle).await?;
+        return Ok(());
+    }
+
     let uid = user_id_of_msg(&msg).unwrap_or(0);
     let role = resolve_role(uid, &cfg.admin_ids, &settings);
+    // Выбранные в Telegram люди: только владелец, только в ожидании выбора и
+    // только ответ на нашу кнопку. Всё прочее молча игнорируется — иначе
+    // кто угодно мог бы прислать users_shared и добавить себя.
+    if let Some(shared) = msg.shared_users() {
+        let state = dialogue.get().await?.unwrap_or_default();
+        let awaiting = matches!(state, State::AwaitingUserPick { .. });
+        if users::accept_shared(role.is_owner(), awaiting, shared.request_id.0) {
+            dialogue.update(State::Idle).await?;
+            users::finish_pick(
+                &bot,
+                msg.chat.id,
+                settings.lang(uid),
+                &settings,
+                &cfg.admin_ids,
+                uid,
+                shared,
+            )
+            .await;
+        }
+        return Ok(());
+    }
     if role == Role::Denied {
         tracing::warn!(user_id = uid, "отклонён доступ (message)");
         let lang = settings.lang(uid);
@@ -1825,11 +1871,13 @@ async fn message_handler(
                 }
             }
         }
-        // Выбор людей из Telegram — задача 7.
+        // Текст во время выбора людей («Отмена» или что угодно ещё) — выход
+        // из выбора: клавиатура убирается, владелец возвращается в список.
         State::AwaitingUserPick { .. } => {
             dialogue.update(State::Idle).await?;
-            bot.send_message(msg.chat.id, session_expired_text(lang))
-                .await?;
+            if role.is_owner() {
+                users::cancel_pick(&bot, msg.chat.id, lang, &settings).await;
+            }
         }
         State::AwaitingName { prompt } => {
             let name = msg.text().unwrap_or_default().to_string();
@@ -5828,11 +5876,19 @@ async fn callback_handler(
                 .update(State::AwaitingUserDefaultLimit { prompt: msg_id })
                 .await?;
         }
-        // Добавление и ссылки-приглашения — задачи 7–8.
-        Action::UserAddPick
-        | Action::UserInvite
-        | Action::UserInviteRevoke
-        | Action::UsersExpiryResume
+        Action::UserAddPick => {
+            if let Some(prompt) = users::start_pick(&bot, chat, lang).await {
+                dialogue.update(State::AwaitingUserPick { prompt }).await?;
+            }
+        }
+        Action::UserInvite => {
+            users::create_invite(&bot, chat, msg_id, lang, &settings, uid).await;
+        }
+        Action::UserInviteRevoke => {
+            users::revoke_invites(&bot, chat, msg_id, lang, &settings, uid).await;
+        }
+        // Сроки и передача конфига — задачи 8–9.
+        Action::UsersExpiryResume
         | Action::AssignAsk(_)
         | Action::AssignTo(_, _)
         | Action::Unassign(_)
