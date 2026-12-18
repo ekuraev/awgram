@@ -291,14 +291,17 @@ impl Store {
 
     /// Привязка клиента к пользователю (None — отвязка). Строки clients может
     /// ещё не быть — upsert, как assign_client_group; «оживляет» удалённого,
-    /// и тогда это новый клиент с тем же именем: first_seen = now. false —
-    /// ошибка БД (залогирована).
+    /// и тогда это новый клиент с тем же именем: first_seen = now. Конфиг
+    /// пользователя не бывает в группе — при назначении владельца group_id
+    /// сбрасывается (иначе оживлённая строка унесла бы старую группу и
+    /// стала видна её админу). false — ошибка БД (залогирована).
     pub fn set_client_owner(&self, name: &str, owner: Option<i64>, now: i64) -> bool {
         match self.with_conn(|c| {
             c.execute(
                 "INSERT INTO clients(name, ip, first_seen, last_seen, owner_user_id)
                  VALUES(?1, '', ?2, ?2, ?3)
                  ON CONFLICT(name) DO UPDATE SET owner_user_id=?3,
+                     group_id=CASE WHEN ?3 IS NOT NULL THEN NULL ELSE group_id END,
                      first_seen=CASE WHEN removed_at IS NULL THEN first_seen ELSE ?2 END,
                      removed_at=NULL",
                 rusqlite::params![name, now, owner],
@@ -582,6 +585,26 @@ mod tests {
         s.with_conn(|c| c.execute_batch("DROP TABLE clients"))
             .unwrap();
         assert!(!s.set_client_owner("b", Some(10), 400));
+    }
+
+    #[test]
+    fn set_client_owner_drops_stale_group() {
+        let s = Store::open_in_memory();
+        let g = s.create_group("G", 100).unwrap();
+        // владелец забрал конфиг у пользователя, перенёс в группу, удалил
+        s.set_client_owner("k7q-phone", Some(10), 100);
+        s.set_client_owner("k7q-phone", None, 110);
+        s.assign_client_group("k7q-phone", Some(g), 120);
+        s.mark_client_removed("k7q-phone", 130);
+        // пользователь снова выпускает «phone» — группа не возвращается
+        assert!(s.set_client_owner("k7q-phone", Some(10), 200));
+        assert_eq!(s.client_group("k7q-phone"), None);
+        assert_eq!(s.group_client_count(g), 0);
+        // снятие владельца группу не трогает
+        s.set_client_owner("x", None, 100);
+        s.assign_client_group("x", Some(g), 100);
+        assert!(s.set_client_owner("x", None, 300));
+        assert_eq!(s.client_group("x"), Some(g));
     }
 
     #[test]

@@ -7258,8 +7258,11 @@ mod tests {
         // 999 — настоящий пользователь, и «mine» — его живой конфиг: общая
         // таблица проверяет реального пользователя, а не uid без строки в
         // users, и на «своём» клиенте ему всё равно открыты только My*.
+        // Хозяин назначается до группы: set_client_owner сбрасывает группу,
+        // а таблице нужен клиент, который одновременно и в группе GA, и чей-то.
         store.add_user(999, "Ann", None, 1, 10);
         store.set_client_owner("mine", Some(999), 10);
+        store.assign_client_group("mine", Some(ga_group), 10);
         let k = crate::backup::Key::Bundle("T".into());
         let ik = crate::backup::Key::Installer("T".into());
 
