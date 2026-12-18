@@ -188,6 +188,10 @@ pub enum Action {
     MotdAudience,
     MotdAskExpiry,
     MotdClearExpiry,
+    /// «📣 Разослать сейчас»: подтверждение с числом получателей.
+    MotdAskBroadcast,
+    /// Подтверждённая рассылка объявления.
+    MotdBroadcast,
     Unknown,
 }
 
@@ -1374,7 +1378,9 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
         | TextReset(_)
         | MotdAudience
         | MotdAskExpiry
-        | MotdClearExpiry => role.is_owner(),
+        | MotdClearExpiry
+        | MotdAskBroadcast
+        | MotdBroadcast => role.is_owner(),
     }
 }
 
@@ -6454,6 +6460,14 @@ async fn callback_handler(
             dialogue.update(State::Idle).await?;
             editor::clear_motd_expiry(&bot, chat, msg_id, lang, &settings).await;
         }
+        Action::MotdAskBroadcast => {
+            dialogue.update(State::Idle).await?;
+            editor::ask_broadcast(&bot, chat, msg_id, lang, &settings, &cfg.admin_ids).await;
+        }
+        Action::MotdBroadcast => {
+            dialogue.update(State::Idle).await?;
+            editor::broadcast(&bot, chat, msg_id, lang, &settings, uid, &cfg.admin_ids).await;
+        }
         Action::Unknown => {
             edit_or_send(
                 &bot,
@@ -7578,6 +7592,8 @@ mod tests {
             MotdAudience,
             MotdAskExpiry,
             MotdClearExpiry,
+            MotdAskBroadcast,
+            MotdBroadcast,
             Unknown,
         ];
 
@@ -7706,7 +7722,7 @@ mod tests {
                 | UserDeleteAllYes(_) => {}
                 UserExpiryAdd(_, _) | AssignTo(_, _) => {}
                 Texts | TextSave | TextRedo | TextCancel | MotdAudience | MotdAskExpiry
-                | MotdClearExpiry => {}
+                | MotdClearExpiry | MotdAskBroadcast | MotdBroadcast => {}
                 TextSlot(_) | TextAskReset(_) | TextReset(_) => {}
                 TextEdit(_, _) | TextPreview(_, _) => {}
                 Unknown => {}
@@ -7946,6 +7962,8 @@ mod tests {
             (Action::MotdAudience, true, false),
             (Action::MotdAskExpiry, true, false),
             (Action::MotdClearExpiry, true, false),
+            (Action::MotdAskBroadcast, true, false),
+            (Action::MotdBroadcast, true, false),
             (Action::NetExitOffAsk, true, false),
             (Action::NetExitRun(None), true, false),
             (
@@ -8413,6 +8431,8 @@ mod tests {
         // Точные строки — раньше префиксов: tx:expclr не становится tx:exp.
         assert_eq!(parse_callback("tx:exp"), Action::MotdAskExpiry);
         assert_eq!(parse_callback("tx:expclr"), Action::MotdClearExpiry);
+        assert_eq!(parse_callback("tx:bc"), Action::MotdAskBroadcast);
+        assert_eq!(parse_callback("tx:bcgo"), Action::MotdBroadcast);
         // Неизвестное — как прочие неизвестные callback.
         for bad in [
             "tx:e:nope:en",
@@ -8443,6 +8463,8 @@ mod tests {
             Action::MotdAudience,
             Action::MotdAskExpiry,
             Action::MotdClearExpiry,
+            Action::MotdAskBroadcast,
+            Action::MotdBroadcast,
         ];
         for a in &actions {
             assert!(authorize(a, &Role::Owner, &store, 1), "owner: {a:?}");

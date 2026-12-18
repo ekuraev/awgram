@@ -4217,6 +4217,66 @@ pub fn ask_motd_expiry(lang: Lang) -> String {
         "⏱ When should the announcement end? E.g. 3d, 12h, 2w.",
     )
 }
+pub fn btn_motd_broadcast(lang: Lang) -> String {
+    pick(lang, "📣 Разослать сейчас", "📣 Send to everyone now")
+}
+pub fn btn_motd_broadcast_yes(lang: Lang) -> String {
+    pick(lang, "📣 Да, разослать", "📣 Yes, send")
+}
+/// Подтверждение рассылки объявления `n` получателям.
+pub fn confirm_motd_broadcast(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "📣 Разослать объявление сейчас?\nПолучателей: {n}. Каждый получит его отдельным сообщением на своём языке."
+        ),
+        Lang::En => format!(
+            "📣 Send the announcement now?\nRecipients: {n}. Each gets it as a separate message in their language."
+        ),
+    }
+}
+pub fn motd_broadcast_nobody(lang: Lang) -> String {
+    pick(
+        lang,
+        "📣 Получателей нет: под выбранную аудиторию сейчас никто не подходит.",
+        "📣 No recipients: nobody matches the chosen audience right now.",
+    )
+}
+pub fn motd_broadcast_unavailable(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Объявление не задано или истекло — рассылать нечего.",
+        "⚠️ The announcement is not set or has ended — nothing to send.",
+    )
+}
+pub fn motd_broadcast_busy(lang: Lang) -> String {
+    pick(
+        lang,
+        "⏳ Рассылка уже идёт — дождитесь отчёта.",
+        "⏳ A broadcast is already running — wait for its report.",
+    )
+}
+/// Рассылка запущена в фоне на `n` получателей.
+pub fn motd_broadcast_started(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Ru => {
+            format!("📣 Рассылка запущена: получателей {n}. Отчёт придёт отдельным сообщением.")
+        }
+        Lang::En => {
+            format!("📣 Broadcast started: {n} recipients. The report comes as a separate message.")
+        }
+    }
+}
+/// Отчёт инициатору по окончании рассылки.
+pub fn motd_broadcast_report(lang: Lang, sent: usize, failed: usize) -> String {
+    match lang {
+        Lang::Ru => {
+            format!("📣 Рассылка объявления завершена: доставлено {sent}, не доставлено {failed}.")
+        }
+        Lang::En => {
+            format!("📣 Announcement broadcast finished: delivered {sent}, not delivered {failed}.")
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -4554,6 +4614,15 @@ mod tests {
                 assert!(!text_change_failed(l).is_empty());
                 assert!(!confirm_text_reset(l, "t", true).is_empty());
                 assert!(!ask_motd_expiry(l).is_empty());
+                assert!(!btn_motd_broadcast(l).is_empty());
+                assert!(!btn_motd_broadcast_yes(l).is_empty());
+                assert!(confirm_motd_broadcast(l, 7).contains('7'));
+                assert!(!motd_broadcast_nobody(l).is_empty());
+                assert!(!motd_broadcast_unavailable(l).is_empty());
+                assert!(!motd_broadcast_busy(l).is_empty());
+                assert!(motd_broadcast_started(l, 7).contains('7'));
+                let r = motd_broadcast_report(l, 12, 3);
+                assert!(r.contains("12") && r.contains('3'), "{r}");
             }
             assert!(!ask_client_name(l, true).is_empty());
             assert!(!ask_expiry(l).is_empty());

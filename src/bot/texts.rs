@@ -2,6 +2,12 @@
 //! с предпросмотром, сброс и параметры объявления. Проверка и подстановки —
 //! в `crate::texts`; диспатч кнопок и сообщений — в `handlers`.
 
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use teloxide::prelude::*;
 use teloxide::types::{
     InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, MessageId, ParseMode,
@@ -9,10 +15,11 @@ use teloxide::types::{
 use teloxide::utils::render::Renderer;
 
 use crate::bot::handlers::{edit_or_send, now_epoch, Action};
+use crate::bot::users::user_is_expired;
 use crate::bot::State;
 use crate::i18n::{self, html_escape, lang_code, parse_lang, Lang};
 use crate::store::{EventKind, Store};
-use crate::texts::{self, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE};
+use crate::texts::{self, Audience, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE};
 
 /// Сколько видимых символов текста показывает карточка на язык.
 const CARD_EXCERPT: usize = 200;
@@ -268,21 +275,32 @@ pub fn list_menu(lang: Lang) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(rows)
 }
 
-/// Ряды параметров объявления на его карточке.
-fn motd_rows(store: &Store, lang: Lang) -> Vec<Vec<InlineKeyboardButton>> {
+/// Ряды параметров объявления на его карточке; «📣 Разослать сейчас» —
+/// только когда объявление задано и не истекло.
+fn motd_rows(store: &Store, lang: Lang, now: i64) -> Vec<Vec<InlineKeyboardButton>> {
     let meta = store.motd_meta();
     let mut expiry = vec![cb(&i18n::btn_motd_expiry(lang), "tx:exp")];
     if meta.expires_at.is_some() {
         expiry.push(cb(&i18n::btn_motd_expiry_clear(lang), "tx:expclr"));
     }
-    vec![
+    let mut rows = vec![
         vec![cb(&i18n::btn_motd_audience(lang, meta.audience), "tx:aud")],
         expiry,
-    ]
+    ];
+    if motd_live(store, now) {
+        rows.push(vec![cb(&i18n::btn_motd_broadcast(lang), "tx:bc")]);
+    }
+    rows
 }
 
 /// Клавиатура карточки слота.
-pub fn card_menu(store: &Store, slot: Slot, mode: LangMode, lang: Lang) -> InlineKeyboardMarkup {
+pub fn card_menu(
+    store: &Store,
+    slot: Slot,
+    mode: LangMode,
+    lang: Lang,
+    now: i64,
+) -> InlineKeyboardMarkup {
     let key = slot.key();
     let ru = store.text(slot, Lang::Ru);
     let en = store.text(slot, Lang::En);
@@ -311,7 +329,7 @@ pub fn card_menu(store: &Store, slot: Slot, mode: LangMode, lang: Lang) -> Inlin
         rows.push(previews);
     }
     if slot == Slot::Motd {
-        rows.extend(motd_rows(store, lang));
+        rows.extend(motd_rows(store, lang, now));
     }
     let mut last = Vec::new();
     let resettable = ru.is_some()
@@ -348,6 +366,8 @@ pub fn parse_tx(rest: &str) -> Option<Action> {
         "aud" => return Some(Action::MotdAudience),
         "exp" => return Some(Action::MotdAskExpiry),
         "expclr" => return Some(Action::MotdClearExpiry),
+        "bc" => return Some(Action::MotdAskBroadcast),
+        "bcgo" => return Some(Action::MotdBroadcast),
         _ => {}
     }
     let (kind, arg) = rest.split_once(':')?;
@@ -427,8 +447,16 @@ async fn show_card_with(
     notice: Option<String>,
 ) {
     let mode = store.lang_mode();
-    let text = with_notice(notice, slot_card(store, slot, mode, lang, now_epoch()));
-    edit_or_send(bot, chat, msg_id, text, card_menu(store, slot, mode, lang)).await;
+    let now = now_epoch();
+    let text = with_notice(notice, slot_card(store, slot, mode, lang, now));
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        text,
+        card_menu(store, slot, mode, lang, now),
+    )
+    .await;
 }
 
 /// Карточка после изменения: при неудачной записи — с предупреждением сверху.
@@ -804,6 +832,229 @@ pub async fn clear_motd_expiry(
     show_card_after(bot, chat, msg_id, lang, store, Slot::Motd, ok).await;
 }
 
+// --- рассылка объявления ---
+
+/// Пауза между сообщениями рассылки: держит бота ниже лимитов Telegram.
+const BROADCAST_PAUSE: Duration = Duration::from_millis(50);
+
+/// Объявление задано хотя бы на одном языке и не истекло.
+pub fn motd_live(store: &Store, now: i64) -> bool {
+    let set =
+        store.text(Slot::Motd, Lang::Ru).is_some() || store.text(Slot::Motd, Lang::En).is_some();
+    set && !store.motd_meta().expires_at.is_some_and(|t| t <= now)
+}
+
+/// Получатели рассылки: по аудитории, без владельцев, без истёкших пользователей, без повторов.
+pub fn broadcast_recipients(
+    store: &Store,
+    admin_ids: &[i64],
+    audience: Audience,
+    now: i64,
+) -> Vec<i64> {
+    let mut out = BTreeSet::new();
+    if matches!(audience, Audience::All | Audience::Users) {
+        out.extend(
+            store
+                .list_users()
+                .iter()
+                .filter(|u| !user_is_expired(u, now))
+                .map(|u| u.user_id),
+        );
+    }
+    if matches!(audience, Audience::All | Audience::Admins) {
+        out.extend(store.all_group_admin_ids());
+    }
+    out.retain(|uid| !admin_ids.contains(uid));
+    out.into_iter().collect()
+}
+
+/// Текст для получателя или None, если объявление не задано/истекло.
+/// Аудитория проверяется так же, как на экранах: получатель, которому
+/// настройка аудитории его не показала бы, текста не получает.
+pub fn broadcast_text(store: &Store, uid: i64, now: i64) -> Option<String> {
+    let is_user = store.user(uid).is_some_and(|u| !user_is_expired(&u, now));
+    let is_admin = !store.admin_group_ids(uid).is_empty();
+    texts::active_motd(store, store.lang(uid), is_user, is_admin, now).map(|t| i18n::motd_block(&t))
+}
+
+/// Итог рассылки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BroadcastReport {
+    pub sent: usize,
+    pub failed: usize,
+}
+
+/// Последовательная отправка с паузой `pause` между сообщениями. Неудача у
+/// одного получателя идёт в `failed` и рассылку не прерывает.
+pub async fn run_broadcast<F, Fut>(
+    recipients: Vec<i64>,
+    pause: Duration,
+    send: F,
+) -> BroadcastReport
+where
+    F: Fn(i64) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut report = BroadcastReport { sent: 0, failed: 0 };
+    for (i, uid) in recipients.into_iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(pause).await;
+        }
+        if send(uid).await {
+            report.sent += 1;
+        } else {
+            report.failed += 1;
+        }
+    }
+    report
+}
+
+/// Одна рассылка на процесс. Флаг поднимает `try_acquire`, снимает `Drop`
+/// тикета — тикет живёт в фоновой задаче до её конца, в том числе при панике.
+#[derive(Default)]
+pub struct BroadcastGuard {
+    busy: AtomicBool,
+}
+
+/// Право на рассылку; пока жив — другие `try_acquire` получают `None`.
+pub struct BroadcastTicket {
+    busy: &'static AtomicBool,
+}
+
+impl BroadcastGuard {
+    pub const fn new() -> BroadcastGuard {
+        BroadcastGuard {
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// Тикет, если рассылка сейчас не идёт; иначе `None`.
+    pub fn try_acquire(&'static self) -> Option<BroadcastTicket> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| BroadcastTicket { busy: &self.busy })
+    }
+}
+
+impl Drop for BroadcastTicket {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Рассылка объявления — на весь процесс.
+static BROADCAST: BroadcastGuard = BroadcastGuard::new();
+
+/// Клавиатура подтверждения: получателей нет — только «Назад».
+fn broadcast_confirm_menu(lang: Lang, n: usize) -> InlineKeyboardMarkup {
+    let back = cb(&i18n::btn_text_back(lang), "tx:s:motd");
+    let row = if n == 0 {
+        vec![back]
+    } else {
+        vec![cb(&i18n::btn_motd_broadcast_yes(lang), "tx:bcgo"), back]
+    };
+    InlineKeyboardMarkup::new(vec![row])
+}
+
+/// «📣 Разослать сейчас»: подтверждение с числом получателей. Объявление
+/// сняли или оно истекло (кнопка устарела) — карточка с пояснением.
+pub async fn ask_broadcast(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    admin_ids: &[i64],
+) {
+    let now = now_epoch();
+    if !motd_live(store, now) {
+        let notice = Some(i18n::motd_broadcast_unavailable(lang));
+        show_card_with(bot, chat, msg_id, lang, store, Slot::Motd, notice).await;
+        return;
+    }
+    let n = broadcast_recipients(store, admin_ids, store.motd_meta().audience, now).len();
+    let text = if n == 0 {
+        i18n::motd_broadcast_nobody(lang)
+    } else {
+        i18n::confirm_motd_broadcast(lang, n)
+    };
+    edit_or_send(bot, chat, msg_id, text, broadcast_confirm_menu(lang, n)).await;
+}
+
+/// «📣 Да, разослать»: проверка, захват флага и фоновая рассылка. Обработчик
+/// сразу возвращается; отчёт задача шлёт инициатору отдельным сообщением.
+pub async fn broadcast(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Arc<Store>,
+    uid: i64,
+    admin_ids: &[i64],
+) {
+    let now = now_epoch();
+    if !motd_live(store, now) {
+        let notice = Some(i18n::motd_broadcast_unavailable(lang));
+        show_card_with(bot, chat, msg_id, lang, store, Slot::Motd, notice).await;
+        return;
+    }
+    let Some(ticket) = BROADCAST.try_acquire() else {
+        let notice = Some(i18n::motd_broadcast_busy(lang));
+        show_card_with(bot, chat, msg_id, lang, store, Slot::Motd, notice).await;
+        return;
+    };
+    let recipients = broadcast_recipients(store, admin_ids, store.motd_meta().audience, now);
+    let n = recipients.len();
+    let notice = Some(i18n::motd_broadcast_started(lang, n));
+    show_card_with(bot, chat, msg_id, lang, store, Slot::Motd, notice).await;
+    let bot = bot.clone();
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        let report = {
+            // Тикет живёт до конца отправки: флаг снимается и после паники.
+            let _ticket = ticket;
+            run_broadcast(recipients, BROADCAST_PAUSE, |to| {
+                let bot = bot.clone();
+                let store = Arc::clone(&store);
+                async move {
+                    // Текст — в момент отправки: объявление могли снять или
+                    // поменять аудиторию посреди рассылки. Замок БД не
+                    // держится через отправку — `broadcast_text` его отпускает.
+                    let Some(text) = broadcast_text(&store, to, now_epoch()) else {
+                        return false;
+                    };
+                    match bot
+                        .send_message(ChatId(to), text)
+                        .parse_mode(ParseMode::Html)
+                        .await
+                    {
+                        Ok(_) => true,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "объявление не доставлено");
+                            false
+                        }
+                    }
+                }
+            })
+            .await
+        };
+        // Отчёт — на языке инициатора на момент окончания.
+        let lang = store.lang(uid);
+        let text = i18n::motd_broadcast_report(lang, report.sent, report.failed);
+        if let Err(e) = bot.send_message(chat, text).await {
+            tracing::warn!(error = %e, "отчёт о рассылке не доставлен");
+        }
+        store.log_event(
+            now_epoch(),
+            EventKind::TextBroadcast,
+            None,
+            Some(uid),
+            Some(&format!("sent={} failed={}", report.sent, report.failed)),
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,7 +1269,7 @@ mod tests {
                 })
                 .collect()
         };
-        let both = data(card_menu(&s, Slot::ConfigNote, LangMode::Both, Lang::Ru));
+        let both = data(card_menu(&s, Slot::ConfigNote, LangMode::Both, Lang::Ru, 0));
         assert!(both.contains(&"tx:e:config_note:ru".to_string()));
         assert!(both.contains(&"tx:e:config_note:en".to_string()));
         assert!(both.contains(&"tx".to_string()));
@@ -1027,7 +1278,7 @@ mod tests {
             .iter()
             .any(|d| d.starts_with("tx:p:") || d.starts_with("tx:ar:")));
         s.set_text(Slot::ConfigNote, Lang::Ru, "x");
-        let en = data(card_menu(&s, Slot::ConfigNote, LangMode::En, Lang::Ru));
+        let en = data(card_menu(&s, Slot::ConfigNote, LangMode::En, Lang::Ru, 0));
         assert!(en.contains(&"tx:e:config_note:en".to_string()));
         assert!(!en.contains(&"tx:e:config_note:ru".to_string()));
         assert!(
@@ -1037,20 +1288,32 @@ mod tests {
         assert!(!en.contains(&"tx:p:config_note:ru".to_string()));
         assert!(en.contains(&"tx:ar:config_note".to_string()));
         // Объявление: аудитория, срок; «снять срок» — только когда он есть.
-        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru));
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru, 0));
         assert!(m.contains(&"tx:aud".to_string()) && m.contains(&"tx:exp".to_string()));
         assert!(!m.contains(&"tx:expclr".to_string()));
+        // Объявление не задано — разослать нечего.
+        assert!(!m.contains(&"tx:bc".to_string()));
+        s.set_text(Slot::Motd, Lang::En, "m");
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru, 0));
+        assert!(m.contains(&"tx:bc".to_string()));
         s.set_motd_meta(&MotdMeta {
             audience: Audience::All,
             expires_at: Some(5),
         });
-        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru));
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru, 0));
         assert!(m.contains(&"tx:expclr".to_string()));
-        // Каждая кнопка списка и карточек укладывается в 64 байта и разбирается.
+        assert!(m.contains(&"tx:bc".to_string()));
+        // Истекло — кнопки рассылки нет.
+        let m = data(card_menu(&s, Slot::Motd, LangMode::Both, Lang::Ru, 5));
+        assert!(!m.contains(&"tx:bc".to_string()));
+        // Каждая кнопка списка, карточек и подтверждения рассылки укладывается
+        // в 64 байта и разбирается.
         let mut all = data(list_menu(Lang::Ru));
         for slot in Slot::ALL {
-            all.extend(data(card_menu(&s, slot, LangMode::Both, Lang::Ru)));
+            all.extend(data(card_menu(&s, slot, LangMode::Both, Lang::Ru, 0)));
         }
+        all.extend(data(broadcast_confirm_menu(Lang::Ru, 3)));
+        all.extend(data(broadcast_confirm_menu(Lang::Ru, 0)));
         for d in all {
             assert!(d.len() <= 64, "{d}");
             if d != "settings" {
@@ -1060,5 +1323,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Пользователь `uid`; `expires_at` — конец доступа (`None` — бессрочно).
+    fn add_user(s: &Store, uid: i64, expires_at: Option<i64>) {
+        s.add_user(uid, &format!("u{uid}"), None, 9, 0);
+        s.set_user_expiry(uid, expires_at);
+    }
+
+    #[test]
+    fn recipients_by_audience() {
+        let s = store();
+        let now = 1_000;
+        add_user(&s, 1, None);
+        add_user(&s, 2, Some(now));
+        add_user(&s, 3, Some(now + 1));
+        add_user(&s, 9, None);
+        let g = s.create_group("g", 0).unwrap();
+        s.add_group_admin(g, 3, 9, 0);
+        s.add_group_admin(g, 4, 9, 0);
+        let owners = [9];
+        let r = |a| broadcast_recipients(&s, &owners, a, now);
+        assert_eq!(r(Audience::All), vec![1, 3, 4]);
+        assert_eq!(r(Audience::Users), vec![1, 3]);
+        assert_eq!(r(Audience::Admins), vec![3, 4]);
+        // Групповой админ с истёкшим доступом пользователя остаётся админом.
+        add_user(&s, 5, Some(now - 1));
+        s.add_group_admin(g, 5, 9, 0);
+        // Админ нескольких групп получает одно сообщение.
+        let g2 = s.create_group("g2", 0).unwrap();
+        s.add_group_admin(g2, 4, 9, 0);
+        assert_eq!(r(Audience::All), vec![1, 3, 4, 5]);
+        assert_eq!(r(Audience::Users), vec![1, 3]);
+        assert_eq!(r(Audience::Admins), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn broadcast_text_per_language_with_fallback() {
+        let s = store();
+        add_user(&s, 7, None);
+        s.set_lang(7, Lang::En);
+        s.set_text(Slot::Motd, Lang::Ru, "Привет");
+        assert_eq!(broadcast_text(&s, 7, 0).as_deref(), Some("📢 Привет"));
+        // Ни пользователь, ни админ — объявление ему не адресовано.
+        assert_eq!(broadcast_text(&s, 8, 0), None);
+    }
+
+    #[test]
+    fn broadcast_text_follows_audience() {
+        let s = store();
+        let now = 1_000;
+        s.set_text(Slot::Motd, Lang::Ru, "м");
+        add_user(&s, 1, None);
+        add_user(&s, 5, Some(now));
+        let g = s.create_group("g", 0).unwrap();
+        s.add_group_admin(g, 5, 9, 0);
+        let set = |audience| {
+            s.set_motd_meta(&MotdMeta {
+                audience,
+                expires_at: None,
+            })
+        };
+        set(Audience::Admins);
+        assert_eq!(broadcast_text(&s, 1, now), None);
+        assert!(broadcast_text(&s, 5, now).is_some());
+        // Истёкший пользователь-админ для аудитории «пользователи» не считается.
+        set(Audience::Users);
+        assert!(broadcast_text(&s, 1, now).is_some());
+        assert_eq!(broadcast_text(&s, 5, now), None);
+    }
+
+    #[test]
+    fn broadcast_skips_expired_motd() {
+        let s = store();
+        add_user(&s, 1, None);
+        s.set_text(Slot::Motd, Lang::Ru, "м");
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::All,
+            expires_at: Some(100),
+        });
+        assert!(broadcast_text(&s, 1, 99).is_some());
+        assert_eq!(broadcast_text(&s, 1, 100), None);
+        assert!(!motd_live(&s, 100));
+        assert!(motd_live(&s, 99));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_broadcast_counts_and_continues() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        let calls = Mutex::new(Vec::new());
+        let start = tokio::time::Instant::now();
+        let report = run_broadcast(vec![1, 2, 3, 4, 5], Duration::from_millis(50), |uid| {
+            calls.lock().unwrap().push(uid);
+            async move { uid % 2 != 0 }
+        })
+        .await;
+        assert_eq!(report, BroadcastReport { sent: 3, failed: 2 });
+        assert_eq!(*calls.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+        // Пауза между сообщениями: четыре промежутка по 50 мс.
+        assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn broadcast_guard_is_exclusive_and_released() {
+        static G: BroadcastGuard = BroadcastGuard::new();
+        let first = G.try_acquire();
+        assert!(first.is_some());
+        assert!(G.try_acquire().is_none());
+        drop(first);
+        assert!(G.try_acquire().is_some());
     }
 }
