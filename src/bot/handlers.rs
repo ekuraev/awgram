@@ -1722,6 +1722,12 @@ async fn message_handler(
                 shared,
             )
             .await;
+        } else if users::shared_is_stale(role.is_owner(), awaiting, shared.request_id.0) {
+            // Выбор закрыт другим путём (кнопка, ссылка), а клавиатура
+            // осталась — данные не трогаем, только снимаем её.
+            bot.send_message(msg.chat.id, session_expired_text(settings.lang(uid)))
+                .reply_markup(teloxide::types::KeyboardRemove::new())
+                .await?;
         }
         return Ok(());
     }

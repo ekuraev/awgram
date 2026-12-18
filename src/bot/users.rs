@@ -535,8 +535,33 @@ pub async fn show_users(
     render_users(bot, chat, msg_id, lang, store, page, None).await;
 }
 
-/// Карточка пользователя; `note` — итог только что выполненного действия.
-/// Пользователя нет (удалён, пока шёл диалог) — список с пометкой.
+/// Текст и клавиатура карточки пользователя; `note` — итог только что
+/// выполненного действия. Пользователя нет (удалён, пока шёл диалог) —
+/// список с пометкой.
+fn user_card_screen(
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+    note: Option<String>,
+    now: i64,
+) -> (String, InlineKeyboardMarkup) {
+    let Some(u) = store.user(uid) else {
+        return users_screen(lang, store, 0, Some(i18n::user_not_found(lang)), now);
+    };
+    let card = i18n::user_card(
+        lang,
+        &u,
+        store.user_client_count(uid),
+        store.user_limit(&u),
+        now,
+    );
+    let text = match note {
+        Some(n) => format!("{n}\n\n{card}"),
+        None => card,
+    };
+    (text, menu::user_card_menu(lang, uid))
+}
+
 pub async fn show_user_card(
     bot: &Bot,
     chat: ChatId,
@@ -546,31 +571,8 @@ pub async fn show_user_card(
     uid: i64,
     note: Option<String>,
 ) {
-    let Some(u) = store.user(uid) else {
-        render_users(
-            bot,
-            chat,
-            msg_id,
-            lang,
-            store,
-            0,
-            Some(i18n::user_not_found(lang)),
-        )
-        .await;
-        return;
-    };
-    let card = i18n::user_card(
-        lang,
-        &u,
-        store.user_client_count(uid),
-        store.user_limit(&u),
-        now_epoch(),
-    );
-    let text = match note {
-        Some(n) => format!("{n}\n\n{card}"),
-        None => card,
-    };
-    edit_or_send(bot, chat, msg_id, text, menu::user_card_menu(lang, uid)).await;
+    let (text, kb) = user_card_screen(lang, store, uid, note, now_epoch());
+    edit_or_send(bot, chat, msg_id, text, kb).await;
 }
 
 pub async fn show_user_configs(
@@ -843,6 +845,41 @@ pub fn accept_shared(owner: bool, awaiting_pick: bool, request_id: i32) -> bool 
     owner && awaiting_pick && request_id == USER_PICK_REQUEST_ID
 }
 
+/// Владелец нажал нашу кнопку, но выбор уже закрыт (ушёл кнопкой или
+/// ссылкой): данные не обрабатываются, только «сессия устарела» и снятие
+/// оставшейся клавиатуры.
+pub fn shared_is_stale(owner: bool, awaiting_pick: bool, request_id: i32) -> bool {
+    owner && !awaiting_pick && request_id == USER_PICK_REQUEST_ID
+}
+
+/// Строки итога выбора для владельца. `not_started` — кому не удалось
+/// написать; `bot` — имя бота для ссылки (нет — подсказка без ссылки).
+pub fn pick_summary(
+    lang: Lang,
+    out: &PickOutcome,
+    not_started: &[String],
+    bot: Option<&str>,
+) -> String {
+    let labels = |rows: &[UserRow]| rows.iter().map(i18n::user_label).collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    if !out.added.is_empty() {
+        lines.push(i18n::pick_added(lang, &labels(&out.added)));
+    }
+    if !out.existed.is_empty() {
+        lines.push(i18n::pick_existed(lang, &labels(&out.existed)));
+    }
+    if !out.owners.is_empty() {
+        lines.push(i18n::pick_owners_skipped(lang, out.owners.len()));
+    }
+    if !out.failed.is_empty() {
+        lines.push(i18n::pick_failed(lang, &out.failed));
+    }
+    for name in not_started {
+        lines.push(i18n::user_not_started(lang, name, bot));
+    }
+    lines.join("\n")
+}
+
 /// «➕ Добавить»: reply-клавиатуру правкой не повесить — уходит новым
 /// сообщением, его id становится `prompt` диалога. `None` — не отправилось.
 pub async fn start_pick(bot: &Bot, chat: ChatId, lang: Lang) -> Option<MessageId> {
@@ -854,22 +891,34 @@ pub async fn start_pick(bot: &Bot, chat: ChatId, lang: Lang) -> Option<MessageId
         .ok()
 }
 
-/// Убирает reply-клавиатуру сообщением `text`; его id — под следующий экран.
-async fn close_pick(bot: &Bot, chat: ChatId, text: &str) -> Option<MessageId> {
-    bot.send_message(chat, render::pad_width(text))
+/// Снимает reply-клавиатуру коротким сообщением `text`. Его не правят:
+/// сообщения с не-inline разметкой Bot API править не даёт.
+async fn close_pick(bot: &Bot, chat: ChatId, text: &str) {
+    if let Err(e) = bot
+        .send_message(chat, text)
         .reply_markup(KeyboardRemove::new())
+        .await
+    {
+        tracing::error!(error = %e, "не удалось убрать клавиатуру выбора");
+    }
+}
+
+/// Экран новым сообщением (под только что снятой клавиатурой).
+async fn send_screen(bot: &Bot, chat: ChatId, (text, kb): (String, InlineKeyboardMarkup)) {
+    if let Err(e) = bot
+        .send_message(chat, render::pad_width(&text))
+        .reply_markup(kb)
         .parse_mode(ParseMode::Html)
         .await
-        .map(|m| m.id)
-        .inspect_err(|e| tracing::error!(error = %e, "не удалось убрать клавиатуру выбора"))
-        .ok()
+    {
+        tracing::error!(error = %e, "не удалось показать экран пользователей");
+    }
 }
 
 /// «Отмена» (или любой текст) во время выбора: клавиатура прочь, список.
 pub async fn cancel_pick(bot: &Bot, chat: ChatId, lang: Lang, store: &Store) {
-    if let Some(id) = close_pick(bot, chat, &i18n::user_pick_cancelled(lang)).await {
-        render_users(bot, chat, id, lang, store, 0, None).await;
-    }
+    close_pick(bot, chat, &i18n::user_pick_cancelled(lang)).await;
+    send_screen(bot, chat, users_screen(lang, store, 0, None, now_epoch())).await;
 }
 
 /// Люди выбраны: добавить, поприветствовать новичков (кто ещё не открывал
@@ -910,40 +959,21 @@ pub async fn finish_pick(
             }
         }
     }
-
-    let labels = |rows: &[UserRow]| rows.iter().map(i18n::user_label).collect::<Vec<_>>();
-    let mut lines = Vec::new();
-    if !out.added.is_empty() {
-        lines.push(i18n::pick_added(lang, &labels(&out.added)));
-    }
-    if !out.existed.is_empty() {
-        lines.push(i18n::pick_existed(lang, &labels(&out.existed)));
-    }
-    if !out.owners.is_empty() {
-        lines.push(i18n::pick_owners_skipped(lang, out.owners.len()));
-    }
-    if !out.failed.is_empty() {
-        lines.push(i18n::pick_failed(lang, &out.failed));
-    }
-    if !not_started.is_empty() {
-        let me = bot.get_me().await.ok();
-        let bot_name = me.and_then(|m| m.username.clone()).unwrap_or_default();
-        for name in &not_started {
-            lines.push(i18n::user_not_started(lang, name, &bot_name));
-        }
-    }
-    if lines.is_empty() {
-        lines.push(i18n::user_pick_cancelled(lang));
-    }
-    let summary = lines.join("\n");
-
-    let Some(id) = close_pick(bot, chat, &summary).await else {
-        return;
+    let bot_name = if not_started.is_empty() {
+        None
+    } else {
+        bot.get_me().await.ok().and_then(|m| m.username.clone())
     };
-    match out.added.as_slice() {
-        [one] => show_user_card(bot, chat, id, lang, store, one.user_id, Some(summary)).await,
-        _ => render_users(bot, chat, id, lang, store, 0, Some(summary)).await,
-    }
+    let summary = pick_summary(lang, &out, &not_started, bot_name.as_deref());
+    let note = (!summary.is_empty()).then_some(summary);
+
+    close_pick(bot, chat, &i18n::user_pick_done(lang)).await;
+    let now = now_epoch();
+    let screen = match out.added.as_slice() {
+        [one] => user_card_screen(lang, store, one.user_id, note, now),
+        _ => users_screen(lang, store, 0, note, now),
+    };
+    send_screen(bot, chat, screen).await;
 }
 
 /// «🔗 Ссылка-приглашение»: новая одноразовая ссылка — прямо в сообщении
@@ -1047,7 +1077,12 @@ pub async fn join_by_invite(
 ) {
     let lang = store.lang(uid);
     if admin_ids.contains(&uid) {
-        let _ = bot.send_message(chat, i18n::user_invite_owner(lang)).await;
+        // Владелец мог уйти сюда посреди выбора людей — заодно снять
+        // оставшуюся reply-клавиатуру.
+        let _ = bot
+            .send_message(chat, i18n::user_invite_owner(lang))
+            .reply_markup(KeyboardRemove::new())
+            .await;
         return;
     }
     match store.use_user_invite(token, uid, name, username, now_epoch()) {
@@ -1419,6 +1454,57 @@ esac
         assert!(!accept_shared(false, true, id), "не владелец");
         assert!(!accept_shared(true, false, id), "не ждём выбора");
         assert!(!accept_shared(true, true, id + 1), "чужой request_id");
+        // владелец, выбор уже закрыт: не обрабатывается, но клавиатуру снять
+        assert!(!accept_shared(true, false, id));
+        assert!(shared_is_stale(true, false, id));
+        // всем прочим — тишина
+        assert!(!shared_is_stale(true, true, id), "это обычный приём");
+        assert!(!shared_is_stale(false, false, id), "не владелец");
+        assert!(!shared_is_stale(false, true, id), "не владелец");
+        assert!(!shared_is_stale(true, false, id + 1), "чужой request_id");
+    }
+
+    #[test]
+    fn pick_summary_lists_every_group() {
+        let store = Store::open_in_memory();
+        store.add_user(10, "Old", None, 1, 5);
+        let picked = vec![
+            (1, "Owner".to_string(), None),
+            (10, "Old".to_string(), None),
+            (11, "A<b".to_string(), None),
+        ];
+        let mut out = apply_picked(&store, &[1], &picked, 1, 100);
+        out.failed.push("Bad".into());
+        let text = pick_summary(Lang::Ru, &out, &["A<b".to_string()], Some("mybot"));
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(lines[0].contains("Добавлены") && lines[0].contains("A&lt;b"));
+        assert!(lines[1].contains("Уже были") && lines[1].contains("Old"));
+        assert!(lines[2].contains("Владельцы пропущены: 1"));
+        assert!(lines[3].contains("Не удалось добавить") && lines[3].contains("Bad"));
+        assert!(lines[4].contains("https://t.me/mybot"));
+        // имя бота неизвестно — подсказка без битой ссылки
+        let bare = pick_summary(Lang::Ru, &out, &["A<b".to_string()], None);
+        assert!(!bare.contains("t.me"), "{bare}");
+        // пустые группы строк не дают
+        assert_eq!(
+            pick_summary(Lang::Ru, &PickOutcome::default(), &[], None),
+            ""
+        );
+    }
+
+    #[test]
+    fn user_card_screen_falls_back_to_list() {
+        let store = Store::open_in_memory();
+        store.add_user(10, "Ann", None, 1, 5);
+        let (text, kb) = user_card_screen(Lang::Ru, &store, 10, Some("итог".into()), 100);
+        assert!(
+            text.starts_with("итог\n\n") && text.contains("Ann"),
+            "{text}"
+        );
+        assert_eq!(kb, menu::user_card_menu(Lang::Ru, 10));
+        let (text, _) = user_card_screen(Lang::Ru, &store, 99, None, 100);
+        assert!(text.contains(&i18n::user_not_found(Lang::Ru)), "{text}");
     }
 
     #[test]

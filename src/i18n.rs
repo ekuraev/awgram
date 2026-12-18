@@ -3483,6 +3483,9 @@ pub fn user_pick_prompt(lang: Lang) -> String {
         "Tap «👤 Pick people» below the input field and select up to 10 people.",
     )
 }
+pub fn user_pick_done(lang: Lang) -> String {
+    pick(lang, "Готово.", "Done.")
+}
 pub fn user_pick_cancelled(lang: Lang) -> String {
     pick(lang, "Добавление отменено.", "Adding cancelled.")
 }
@@ -3521,13 +3524,18 @@ pub fn pick_failed(lang: Lang, names: &[String]) -> String {
     }
 }
 /// Новичок ещё не писал боту — Telegram не даёт написать ему первым.
-pub fn user_not_started(lang: Lang, name: &str, bot: &str) -> String {
+/// `bot` — имя бота для ссылки; неизвестно — подсказка без ссылки.
+pub fn user_not_started(lang: Lang, name: &str, bot: Option<&str>) -> String {
     let n = html_escape(name);
-    match lang {
-        Lang::Ru => format!("📨 {n} ещё не открывал бота — попросите открыть: https://t.me/{bot}"),
-        Lang::En => {
-            format!("📨 {n} hasn't opened the bot yet — ask them to open: https://t.me/{bot}")
+    match (lang, bot) {
+        (Lang::Ru, Some(b)) => {
+            format!("📨 {n} ещё не открывал бота — попросите открыть: https://t.me/{b}")
         }
+        (Lang::Ru, None) => format!("📨 {n} ещё не открывал бота — попросите открыть бота."),
+        (Lang::En, Some(b)) => {
+            format!("📨 {n} hasn't opened the bot yet — ask them to open: https://t.me/{b}")
+        }
+        (Lang::En, None) => format!("📨 {n} hasn't opened the bot yet — ask them to open the bot."),
     }
 }
 /// Приветствие новому пользователю (перед экраном «Мои конфиги»).
@@ -3585,10 +3593,12 @@ mod tests {
             assert!(pick_existed(lang, &names).contains("a&lt;b"));
             assert!(pick_failed(lang, &names).contains("a&lt;b"));
             assert!(owner_user_joined(lang, "a<b").contains("a&lt;b"));
-            let hint = user_not_started(lang, "a<b", "mybot");
+            let hint = user_not_started(lang, "a<b", Some("mybot"));
             assert!(hint.contains("a&lt;b") && hint.contains("https://t.me/mybot"));
+            let bare = user_not_started(lang, "a<b", None);
+            assert!(bare.contains("a&lt;b") && !bare.contains("t.me"), "{bare}");
         }
-        assert!(user_not_started(Lang::Ru, "x", "b").contains("ещё не открывал бота"));
+        assert!(user_not_started(Lang::Ru, "x", Some("b")).contains("ещё не открывал бота"));
     }
 
     #[test]
