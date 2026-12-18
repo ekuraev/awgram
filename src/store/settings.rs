@@ -101,15 +101,24 @@ impl Store {
     }
 
     pub(super) fn set_json<T: serde::Serialize>(&self, key: &str, value: &T) {
+        self.try_set_json(key, value);
+    }
+
+    /// Как `set_json`, но сообщает, записалось ли (ошибка — в лог).
+    pub(super) fn try_set_json<T: serde::Serialize>(&self, key: &str, value: &T) -> bool {
         let json = serde_json::to_string(value).expect("настройки сериализуемы");
-        if let Err(e) = self.with_conn(|c| {
+        match self.with_conn(|c| {
             c.execute(
                 "INSERT INTO settings(key,value) VALUES(?1,?2)
                  ON CONFLICT(key) DO UPDATE SET value=?2",
                 rusqlite::params![key, json],
             )
         }) {
-            tracing::error!(error = %e, key, "не удалось сохранить настройку");
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(error = %e, key, "не удалось сохранить настройку");
+                false
+            }
         }
     }
 

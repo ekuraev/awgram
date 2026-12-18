@@ -544,8 +544,10 @@ pub async fn show_users(
 /// «▶️ Возобновить сроки»: снимает стоп после восстановления БД — со
 /// следующего тика задача сроков снова предупреждает и удаляет.
 pub async fn resume_expiry(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
-    store.set_users_expiry_hold(false);
-    let note = Some(i18n::users_expiry_resumed(lang));
+    // Не записалось — список без итога: баннер и кнопка остаются на месте.
+    let note = store
+        .set_users_expiry_hold(false)
+        .then(|| i18n::users_expiry_resumed(lang));
     render_users(bot, chat, msg_id, lang, store, 0, note).await;
 }
 

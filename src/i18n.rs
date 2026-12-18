@@ -3627,14 +3627,24 @@ pub fn user_expiry_warn_owner(lang: Lang, label: &str, expires_at: i64, now: i64
         Lang::En => format!("⏳ Access of user <b>{n}</b> expires in {left} ({date})."),
     }
 }
-pub fn user_expired_user(lang: Lang) -> String {
-    pick(
-        lang,
-        "⛔ Срок доступа истёк, ваши конфиги удалены. Чтобы продлить доступ, \
-         обратитесь к администратору.",
-        "⛔ Your access has expired and your configs have been deleted. Contact \
-         the administrator to extend it.",
-    )
+/// `removed` — сколько конфигов удалено при истечении (0 — их уже не было).
+pub fn user_expired_user(lang: Lang, removed: usize) -> String {
+    match (lang, removed) {
+        (Lang::Ru, 0) => {
+            "⛔ Срок доступа истёк. Чтобы продлить доступ, обратитесь к администратору.".to_string()
+        }
+        (Lang::Ru, k) => format!(
+            "⛔ Срок доступа истёк, ваши конфиги удалены ({k}). Чтобы продлить доступ, \
+             обратитесь к администратору."
+        ),
+        (Lang::En, 0) => {
+            "⛔ Your access has expired. Contact the administrator to extend it.".to_string()
+        }
+        (Lang::En, k) => format!(
+            "⛔ Your access has expired and your configs have been deleted ({k}). \
+             Contact the administrator to extend it."
+        ),
+    }
 }
 /// `removed` — сколько конфигов удалено на этом тике (0 — их уже не было).
 pub fn user_expired_owner(lang: Lang, label: &str, removed: usize) -> String {
@@ -3668,6 +3678,18 @@ pub fn restore_users_hold(lang: Lang) -> String {
         lang,
         "⏸ Сроки пользователей приостановлены — проверьте раздел «Пользователи».",
         "⏸ User deadlines are paused — check the «Users» section.",
+    )
+}
+/// Приписка к итогу восстановления, когда стоп сроков поставить НЕ удалось.
+pub fn restore_users_hold_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось приостановить сроки пользователей: они действуют по датам \
+         из снимка, и конфиги «истёкших» будут удалены. Сразу проверьте сроки в \
+         разделе «Пользователи».",
+        "⚠️ Could not pause user deadlines: they now follow the snapshot's dates, \
+         and configs of «expired» users will be deleted. Check the deadlines in \
+         the «Users» section right away.",
     )
 }
 pub fn users_expiry_resumed(lang: Lang) -> String {

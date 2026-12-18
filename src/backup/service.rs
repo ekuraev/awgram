@@ -71,6 +71,9 @@ pub struct RestoreOutcome {
     /// После замены БД поставлен стоп сроков пользователей
     /// (`users_expiry_hold`): в снимке есть пользователи.
     pub users_hold: bool,
+    /// Стоп был нужен (в снимке есть пользователи), но не записался: сроки
+    /// идут по датам снимка — владельца надо предупредить отдельно.
+    pub users_hold_failed: bool,
 }
 
 fn now_epoch() -> i64 {
@@ -520,6 +523,7 @@ pub async fn restore(
                 db: false,
                 db_error: None,
                 users_hold: false,
+                users_hold_failed: false,
             })
         }
         Located::Bundle(row, path) => {
@@ -529,35 +533,64 @@ pub async fn restore(
                     .await
                     .map_err(blocking_err)??
             };
-            vpn.restore_path(&inner).await?;
+            let with_db = with_db && row.has_db;
+            // С БД: стоп ставим в ТЕКУЩЕЙ БД ещё до восстановления, чтобы
+            // задача сроков не удаляла конфиги ни по старой, ни по новой БД,
+            // пока идёт замена. При провале возвращаем прежнее значение.
+            let was_held = store.users_expiry_hold();
+            if with_db && !store.set_users_expiry_hold(true) {
+                tracing::error!("не удалось поставить стоп сроков перед восстановлением");
+            }
+            if let Err(e) = vpn.restore_path(&inner).await {
+                if with_db {
+                    store.set_users_expiry_hold(was_held);
+                }
+                return Err(e);
+            }
             let mut out = RestoreOutcome {
                 awg: true,
                 db: false,
                 db_error: None,
                 users_hold: false,
+                users_hold_failed: false,
             };
-            if with_db && row.has_db {
+            if with_db {
                 let s = store.clone();
                 // `tmp` переезжает в задачу: временный каталог должен жить,
                 // пока в него распаковывают снимок БД.
-                let res = tokio::task::spawn_blocking(move || restore_db(&s, &path, tmp.path()))
-                    .await
-                    .map_err(blocking_err)?;
+                let res =
+                    match tokio::task::spawn_blocking(move || restore_db(&s, &path, tmp.path()))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            store.set_users_expiry_hold(was_held);
+                            return Err(blocking_err(e));
+                        }
+                    };
                 match res {
                     Ok(()) => {
                         out.db = true;
                         // Таблица users откатилась к снимку: продления, сделанные
                         // после него, потеряны, и задача сроков удалила бы
-                        // конфиги «вновь истёкших» безвозвратно. Стоп ставим уже
-                        // после замены БД — иначе его затёр бы снимок.
-                        if !store.list_users().is_empty() {
-                            store.set_users_expiry_hold(true);
+                        // конфиги «вновь истёкших» безвозвратно. Стоп ставим
+                        // заново уже после замены БД (снимок его затёр); без
+                        // пользователей стоп не нужен — снимаем.
+                        if store.list_users().is_empty() {
+                            store.set_users_expiry_hold(false);
+                        } else if store.set_users_expiry_hold(true) {
                             out.users_hold = true;
+                        } else {
+                            tracing::error!("БД восстановлена, а стоп сроков не записался");
+                            out.users_hold_failed = true;
                         }
                     }
                     // AWG уже восстановлен — откатывать нечего и незачем.
                     // Сообщаем ровно то, что произошло, отдельной строкой.
+                    // Живой осталась прежняя БД с верными сроками — стоп
+                    // возвращаем к прежнему значению.
                     Err(e) => {
+                        store.set_users_expiry_hold(was_held);
                         tracing::error!(
                             error = %e,
                             backup = %row.name,
@@ -713,6 +746,8 @@ if [ "$1" = backup ]; then
   exit 0
 fi
 if [ "$1" = restore ]; then
+  if [ -f "{d}/restore_slow" ]; then sleep 0.5; fi
+  if [ -f "{d}/restore_fail" ]; then echo boom >&2; exit 1; fi
   echo "$2" > "{d}/restore_called"
   echo '{{"command":"restore","ok":true,"applied":true,"rolled_back":false}}'
   exit 0
@@ -961,6 +996,87 @@ exit 1
         assert!(!store.users_expiry_hold());
     }
 
+    /// Бандл с БД, в снимке которой есть пользователь. Возвращает ts.
+    async fn bundle_with_user(vpn: &Arc<Vpn>, store: &Arc<Store>) -> String {
+        store.add_user(42, "Ann", None, 1, 10);
+        let c = create(vpn, store, BackupKind::Manual, None, None, true, 7)
+            .await
+            .unwrap();
+        crate::backup::format::ts_from_bundle_name(&c.row.name)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn restore_with_db_holds_deadlines_while_restoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        let ts = bundle_with_user(&vpn, &store).await;
+        std::fs::write(dir.path().join("restore_slow"), "").unwrap();
+        // пока инсталлер восстанавливает AWG, стоп уже стоит в текущей БД
+        let task = {
+            let (v, s, ts) = (vpn.clone(), store.clone(), ts.clone());
+            tokio::spawn(async move { restore(&v, &s, &Key::Bundle(ts), true).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(store.users_expiry_hold(), "стоп поставлен до замены БД");
+        let out = task.await.unwrap().unwrap();
+        assert!(out.users_hold && store.users_expiry_hold());
+        // только AWG — стоп не трогаем
+        assert!(store.set_users_expiry_hold(false));
+        let task = {
+            let (v, s) = (vpn.clone(), store.clone());
+            tokio::spawn(async move { restore(&v, &s, &Key::Bundle(ts), false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!store.users_expiry_hold());
+        let out = task.await.unwrap().unwrap();
+        assert!(!out.users_hold && !store.users_expiry_hold());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failed_awg_restore_returns_hold_to_previous_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        let ts = bundle_with_user(&vpn, &store).await;
+        std::fs::write(dir.path().join("restore_fail"), "").unwrap();
+        assert!(restore(&vpn, &store, &Key::Bundle(ts.clone()), true)
+            .await
+            .is_err());
+        assert!(!store.users_expiry_hold(), "стоп снят: живая БД прежняя");
+        // стоп уже стоял (прошлое восстановление) — так и остаётся
+        assert!(store.set_users_expiry_hold(true));
+        assert!(restore(&vpn, &store, &Key::Bundle(ts), true).await.is_err());
+        assert!(store.users_expiry_hold());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn restore_reports_failed_hold_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        // запись стопа в снимке (и в текущей БД) всегда падает
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_hold_ins BEFORE INSERT ON settings
+                     WHEN NEW.key='users_expiry_hold'
+                     BEGIN SELECT RAISE(ABORT, 'нет записи'); END;
+                     CREATE TRIGGER no_hold_upd BEFORE UPDATE ON settings
+                     WHEN NEW.key='users_expiry_hold'
+                     BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+                )
+            })
+            .unwrap();
+        let ts = bundle_with_user(&vpn, &store).await;
+        let out = restore(&vpn, &store, &Key::Bundle(ts), true).await.unwrap();
+        assert!(out.db);
+        assert!(!out.users_hold && out.users_hold_failed);
+        assert!(!store.users_expiry_hold());
+    }
+
     #[tokio::test]
     #[serial]
     async fn restore_installer_snapshot_and_missing_key() {
@@ -1163,6 +1279,7 @@ exit 1
         )
         .unwrap();
         store.set_psk_default(true);
+        store.add_user(42, "Ann", None, 1, 10);
 
         let out = restore(&vpn, &store, &Key::Bundle(ts.into()), true)
             .await
@@ -1173,8 +1290,9 @@ exit 1
             out.db_error.is_some(),
             "провал БД должен быть виден вызывающему"
         );
-        // живая БД не тронута
+        // живая БД не тронута, и сроки в ней верные — стоп снят
         assert!(store.psk_default());
+        assert!(!store.users_expiry_hold() && !out.users_hold);
         // и инсталлер действительно звали
         assert!(dir.path().join("restore_called").exists());
     }

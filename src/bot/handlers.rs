@@ -5159,6 +5159,10 @@ async fn callback_handler(
                         text.push('\n');
                         text.push_str(&i18n::restore_users_hold(lang));
                     }
+                    if out.users_hold_failed {
+                        text.push('\n');
+                        text.push_str(&i18n::restore_users_hold_failed(lang));
+                    }
                     text
                 }
                 Err(e) => {

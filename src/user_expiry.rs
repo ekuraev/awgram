@@ -79,18 +79,7 @@ pub async fn tick<N: Notifier>(vpn: &Vpn, store: &Arc<Store>, n: &N, now: i64) {
         let uid = u.user_id;
         match decide(&u, store.user_client_count(uid), now) {
             Step::Idle => {}
-            Step::Warn(stage) => {
-                store.set_user_warn_stage(uid, stage);
-                let Some(exp) = u.expires_at else { continue };
-                let label = crate::i18n::user_label(&u);
-                n.user(
-                    uid,
-                    crate::i18n::user_expiry_warn_user(store.lang(uid), exp, now),
-                )
-                .await;
-                n.owners(&|l| crate::i18n::user_expiry_warn_owner(l, &label, exp, now))
-                    .await;
-            }
+            Step::Warn(stage) => warn(store, n, &u, stage, now).await,
             Step::Sweep | Step::Announce => {
                 if let Some((u, removed)) = sweep(vpn, store, uid, now).await {
                     announce(store, n, &u, removed).await;
@@ -98,6 +87,25 @@ pub async fn tick<N: Notifier>(vpn: &Vpn, store: &Arc<Store>, n: &N, now: i64) {
             }
         }
     }
+}
+
+/// Предупреждение пользователю `u` (строка, прочитанная в начале тика) и
+/// владельцам. Стадия пишется до отправки и условно: не записалась (ошибка
+/// БД, срок сменили, стадию уже записал кто-то другой) — не отправляем,
+/// иначе каждый тик слал бы то же самое или устаревшую дату.
+async fn warn<N: Notifier>(store: &Store, n: &N, u: &UserRow, stage: i64, now: i64) {
+    let Some(exp) = u.expires_at else { return };
+    if !store.set_user_warn_stage(u.user_id, stage, u.expires_at) {
+        return;
+    }
+    let label = crate::i18n::user_label(u);
+    n.user(
+        u.user_id,
+        crate::i18n::user_expiry_warn_user(store.lang(u.user_id), exp, now),
+    )
+    .await;
+    n.owners(&|l| crate::i18n::user_expiry_warn_owner(l, &label, exp, now))
+        .await;
 }
 
 /// Удаляет живые конфиги истёкшего под замком ростера. Строка пользователя
@@ -135,7 +143,11 @@ async fn sweep(vpn: &Vpn, store: &Store, uid: i64, now: i64) -> Option<(UserRow,
     if u.expired_done || store.user_client_count(uid) > 0 {
         return None;
     }
-    store.set_user_expired_done(uid);
+    // Отметка не записалась — не объявляем: иначе на каждом тике повторялись
+    // бы и сообщения, и событие.
+    if !store.set_user_expired_done(uid, u.expires_at) {
+        return None;
+    }
     store.log_event(
         now,
         EventKind::UserExpired,
@@ -151,7 +163,7 @@ async fn announce<N: Notifier>(store: &Store, n: &N, u: &UserRow, removed: usize
     let label = crate::i18n::user_label(u);
     n.user(
         u.user_id,
-        crate::i18n::user_expired_user(store.lang(u.user_id)),
+        crate::i18n::user_expired_user(store.lang(u.user_id), removed),
     )
     .await;
     n.owners(&|l| crate::i18n::user_expired_owner(l, &label, removed))
@@ -496,5 +508,73 @@ esac
         assert_eq!(store.user_client_count(UID), 0);
         assert_eq!(n.attempts(), 2, "повторно не уведомляем");
         assert_eq!(user_expired_events(&store), 1);
+    }
+
+    /// Любое UPDATE users падает — как сбой записи в БД.
+    fn break_user_writes(store: &Store) {
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_user_updates BEFORE UPDATE ON users
+                     BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+                )
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tick_sends_nothing_when_stage_write_fails() {
+        let (_d, vpn) = vpn_stub();
+        let store = store_with(Some(NOW + 2 * 86_400), &[]);
+        break_user_writes(&store);
+        let n = RecordingNotifier::default();
+        tick(&vpn, &store, &n, NOW).await;
+        tick(&vpn, &store, &n, NOW + 60).await;
+        assert_eq!(n.attempts(), 0, "не записали стадию — не шлём");
+        assert_eq!(store.user(UID).unwrap().warn_stage, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tick_does_not_announce_when_expired_done_write_fails() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with(Some(NOW - 1), &["k7q-a"]);
+        break_user_writes(&store);
+        let n = RecordingNotifier::default();
+        tick(&vpn, &store, &n, NOW).await;
+        tick(&vpn, &store, &n, NOW + 60).await;
+        // конфиг удалён (это clients), но объявления нет — ни сообщений, ни события
+        assert!(dir_has(&d, "removed-k7q-a"));
+        assert_eq!(store.user_client_count(UID), 0);
+        assert!(!store.user(UID).unwrap().expired_done);
+        assert_eq!(n.attempts(), 0);
+        assert_eq!(user_expired_events(&store), 0);
+    }
+
+    #[tokio::test]
+    async fn warn_skips_when_deadline_changed_after_read() {
+        let store = store_with(Some(NOW + 2 * 86_400), &[]);
+        let stale = store.user(UID).unwrap();
+        // владелец продлил срок между чтением в начале тика и записью стадии
+        assert!(store.set_user_expiry(UID, Some(NOW + 30 * 86_400)));
+        let n = RecordingNotifier::default();
+        warn(&store, &n, &stale, 1, NOW).await;
+        assert_eq!(n.attempts(), 0);
+        assert_eq!(store.user(UID).unwrap().warn_stage, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sweep_skips_user_extended_before_lock() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with(Some(NOW - 1), &["k7q-a"]);
+        // тик решил «Sweep», а пока ждал замок — срок продлили
+        assert_eq!(decide(&store.user(UID).unwrap(), 1, NOW), Step::Sweep);
+        assert!(store.set_user_expiry(UID, Some(NOW + 10 * 86_400)));
+        assert!(sweep(&vpn, &store, UID, NOW).await.is_none());
+        assert!(!dir_has(&d, "called"), "скрипт не вызван");
+        assert_eq!(store.user_client_count(UID), 1);
+        assert!(!store.user(UID).unwrap().expired_done);
     }
 }

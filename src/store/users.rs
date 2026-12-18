@@ -209,25 +209,42 @@ impl Store {
         }
     }
 
-    pub fn set_user_warn_stage(&self, user_id: i64, stage: i64) {
-        if let Err(e) = self.with_conn(|c| {
+    /// Записывает стадию предупреждения, только если срок всё ещё
+    /// `expires_at` и стадия ниже `stage`: владелец мог сменить срок (это
+    /// сбрасывает стадии) между чтением и записью. true — строка изменена,
+    /// и предупреждение можно отправлять; false — устарело или ошибка БД.
+    pub fn set_user_warn_stage(&self, user_id: i64, stage: i64, expires_at: Option<i64>) -> bool {
+        match self.with_conn(|c| {
             c.execute(
-                "UPDATE users SET warn_stage=?2 WHERE user_id=?1",
-                rusqlite::params![user_id, stage],
+                "UPDATE users SET warn_stage=?2
+                 WHERE user_id=?1 AND expires_at IS ?3 AND warn_stage < ?2",
+                rusqlite::params![user_id, stage, expires_at],
             )
         }) {
-            tracing::error!(error = %e, user_id, "не удалось сохранить стадию предупреждения");
+            Ok(n) => n > 0,
+            Err(e) => {
+                tracing::error!(error = %e, user_id, "не удалось сохранить стадию предупреждения");
+                false
+            }
         }
     }
 
-    pub fn set_user_expired_done(&self, user_id: i64) {
-        if let Err(e) = self.with_conn(|c| {
+    /// Отмечает истечение объявленным — только если срок всё ещё
+    /// `expires_at` и отметки ещё нет. true — строка изменена, и об истечении
+    /// можно сообщать; false — срок сменили, уже отмечено или ошибка БД.
+    pub fn set_user_expired_done(&self, user_id: i64, expires_at: Option<i64>) -> bool {
+        match self.with_conn(|c| {
             c.execute(
-                "UPDATE users SET expired_done=1 WHERE user_id=?1",
-                [user_id],
+                "UPDATE users SET expired_done=1
+                 WHERE user_id=?1 AND expires_at IS ?2 AND expired_done=0",
+                rusqlite::params![user_id, expires_at],
             )
         }) {
-            tracing::error!(error = %e, user_id, "не удалось отметить истечение пользователя");
+            Ok(n) => n > 0,
+            Err(e) => {
+                tracing::error!(error = %e, user_id, "не удалось отметить истечение пользователя");
+                false
+            }
         }
     }
 
@@ -265,8 +282,9 @@ impl Store {
         self.get_json(KEY_EXPIRY_HOLD).unwrap_or(false)
     }
 
-    pub fn set_users_expiry_hold(&self, on: bool) {
-        self.set_json(KEY_EXPIRY_HOLD, &on);
+    /// false — не записалось (ошибка БД, залогирована).
+    pub fn set_users_expiry_hold(&self, on: bool) -> bool {
+        self.try_set_json(KEY_EXPIRY_HOLD, &on)
     }
 
     // ---- владение конфигами ----
@@ -587,8 +605,8 @@ mod tests {
     fn set_user_expiry_resets_stages() {
         let s = Store::open_in_memory();
         s.add_user(10, "Ivan", None, 1, 100);
-        s.set_user_warn_stage(10, 2);
-        s.set_user_expired_done(10);
+        assert!(s.set_user_warn_stage(10, 2, None));
+        assert!(s.set_user_expired_done(10, None));
         let u = s.user(10).unwrap();
         assert_eq!((u.warn_stage, u.expired_done), (2, true));
         assert!(s.set_user_expiry(10, Some(5000)));
@@ -663,9 +681,42 @@ mod tests {
     fn hold_flag_roundtrip() {
         let s = Store::open_in_memory();
         assert!(!s.users_expiry_hold());
-        s.set_users_expiry_hold(true);
+        assert!(s.set_users_expiry_hold(true));
         assert!(s.users_expiry_hold());
-        s.set_users_expiry_hold(false);
+        assert!(s.set_users_expiry_hold(false));
         assert!(!s.users_expiry_hold());
+        // запись не прошла — false, значение прежнее
+        s.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_settings BEFORE UPDATE ON settings
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+            )
+        })
+        .unwrap();
+        assert!(!s.set_users_expiry_hold(true));
+        assert!(!s.users_expiry_hold());
+    }
+
+    #[test]
+    fn stage_writes_are_conditional() {
+        let s = Store::open_in_memory();
+        s.add_user(10, "Ivan", None, 1, 100);
+        assert!(s.set_user_expiry(10, Some(5000)));
+        // срок уже другой — не пишем
+        assert!(!s.set_user_warn_stage(10, 1, Some(4000)));
+        assert_eq!(s.user(10).unwrap().warn_stage, 0);
+        assert!(s.set_user_warn_stage(10, 1, Some(5000)));
+        // повтор той же стадии и понижение — ничего не меняют
+        assert!(!s.set_user_warn_stage(10, 1, Some(5000)));
+        assert!(s.set_user_warn_stage(10, 2, Some(5000)));
+        assert!(!s.set_user_warn_stage(10, 1, Some(5000)));
+        assert_eq!(s.user(10).unwrap().warn_stage, 2);
+        assert!(!s.set_user_warn_stage(99, 1, None));
+
+        assert!(!s.set_user_expired_done(10, Some(4000)));
+        assert!(!s.user(10).unwrap().expired_done);
+        assert!(s.set_user_expired_done(10, Some(5000)));
+        assert!(!s.set_user_expired_done(10, Some(5000)), "уже отмечено");
+        assert!(s.user(10).unwrap().expired_done);
     }
 }
