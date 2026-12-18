@@ -68,6 +68,9 @@ pub struct RestoreOutcome {
     pub awg: bool,
     pub db: bool,
     pub db_error: Option<String>,
+    /// После замены БД поставлен стоп сроков пользователей
+    /// (`users_expiry_hold`): в снимке есть пользователи.
+    pub users_hold: bool,
 }
 
 fn now_epoch() -> i64 {
@@ -516,6 +519,7 @@ pub async fn restore(
                 awg: true,
                 db: false,
                 db_error: None,
+                users_hold: false,
             })
         }
         Located::Bundle(row, path) => {
@@ -530,6 +534,7 @@ pub async fn restore(
                 awg: true,
                 db: false,
                 db_error: None,
+                users_hold: false,
             };
             if with_db && row.has_db {
                 let s = store.clone();
@@ -539,7 +544,17 @@ pub async fn restore(
                     .await
                     .map_err(blocking_err)?;
                 match res {
-                    Ok(()) => out.db = true,
+                    Ok(()) => {
+                        out.db = true;
+                        // Таблица users откатилась к снимку: продления, сделанные
+                        // после него, потеряны, и задача сроков удалила бы
+                        // конфиги «вновь истёкших» безвозвратно. Стоп ставим уже
+                        // после замены БД — иначе его затёр бы снимок.
+                        if !store.list_users().is_empty() {
+                            store.set_users_expiry_hold(true);
+                            out.users_hold = true;
+                        }
+                    }
                     // AWG уже восстановлен — откатывать нечего и незачем.
                     // Сообщаем ровно то, что произошло, отдельной строкой.
                     Err(e) => {
@@ -904,6 +919,46 @@ exit 1
             .unwrap();
         assert!(out.awg && !out.db);
         assert!(!store.psk_default());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn restore_with_db_sets_hold_when_snapshot_has_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        // снимок без пользователей → стоп не нужен
+        let empty = create(&vpn, &store, BackupKind::Manual, None, None, true, 7)
+            .await
+            .unwrap();
+        let empty_ts = crate::backup::format::ts_from_bundle_name(&empty.row.name)
+            .unwrap()
+            .to_string();
+        store.add_user(42, "Ann", None, 1, 10);
+        let c = create(&vpn, &store, BackupKind::Manual, None, None, true, 7)
+            .await
+            .unwrap();
+        let ts = crate::backup::format::ts_from_bundle_name(&c.row.name)
+            .unwrap()
+            .to_string();
+        assert!(!store.users_expiry_hold());
+
+        // только AWG — БД не тронута, стопа нет
+        let out = restore(&vpn, &store, &Key::Bundle(ts.clone()), false)
+            .await
+            .unwrap();
+        assert!(!out.users_hold && !store.users_expiry_hold());
+
+        // с БД, в снимке есть пользователь → стоп ставится уже после замены БД
+        let out = restore(&vpn, &store, &Key::Bundle(ts), true).await.unwrap();
+        assert!(out.db && out.users_hold);
+        assert!(store.users_expiry_hold());
+
+        // снимок без пользователей: стоп не ставится (и снят вместе с БД)
+        let out = restore(&vpn, &store, &Key::Bundle(empty_ts), true)
+            .await
+            .unwrap();
+        assert!(out.db && !out.users_hold);
+        assert!(!store.users_expiry_hold());
     }
 
     #[tokio::test]

@@ -5155,6 +5155,10 @@ async fn callback_handler(
                         text.push('\n');
                         text.push_str(&i18n::restore_db_failed(lang));
                     }
+                    if out.users_hold {
+                        text.push('\n');
+                        text.push_str(&i18n::restore_users_hold(lang));
+                    }
                     text
                 }
                 Err(e) => {
@@ -5893,12 +5897,12 @@ async fn callback_handler(
         Action::UserInviteRevoke => {
             users::revoke_invites(&bot, chat, msg_id, lang, &settings, uid).await;
         }
-        // Сроки и передача конфига — задачи 8–9.
-        Action::UsersExpiryResume
-        | Action::AssignAsk(_)
-        | Action::AssignTo(_, _)
-        | Action::Unassign(_)
-        | Action::Unknown => {
+        Action::UsersExpiryResume => {
+            dialogue.update(State::Idle).await?;
+            users::resume_expiry(&bot, chat, msg_id, lang, &settings).await;
+        }
+        // Передача конфига — задача 9.
+        Action::AssignAsk(_) | Action::AssignTo(_, _) | Action::Unassign(_) | Action::Unknown => {
             edit_or_send(
                 &bot,
                 chat,

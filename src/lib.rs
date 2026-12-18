@@ -7,4 +7,5 @@ pub mod error;
 pub mod i18n;
 pub mod net;
 pub mod store;
+pub mod user_expiry;
 pub mod vpn;

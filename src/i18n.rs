@@ -3581,6 +3581,103 @@ pub fn user_invite_owner(lang: Lang) -> String {
     )
 }
 
+// --- срок доступа (фоновая задача) ---
+/// Сколько осталось до срока: от суток — в днях, меньше — в часах; округление
+/// вверх, чтобы «осталось 0» не появлялось до самого истечения.
+pub fn fmt_left(lang: Lang, secs: i64) -> String {
+    let secs = secs.max(1);
+    if secs > 86_400 {
+        let d = (secs + 86_399) / 86_400;
+        match lang {
+            Lang::Ru => format!("{d} дн."),
+            Lang::En if d == 1 => "1 day".to_string(),
+            Lang::En => format!("{d} days"),
+        }
+    } else {
+        let h = (secs + 3_599) / 3_600;
+        match lang {
+            Lang::Ru => format!("{h} ч."),
+            Lang::En if h == 1 => "1 hour".to_string(),
+            Lang::En => format!("{h} hours"),
+        }
+    }
+}
+pub fn user_expiry_warn_user(lang: Lang, expires_at: i64, now: i64) -> String {
+    let left = fmt_left(lang, expires_at - now);
+    let date = fmt_date(expires_at);
+    match lang {
+        Lang::Ru => format!(
+            "⏳ Срок доступа истекает через {left} ({date}). После этого конфиги \
+             будут удалены. Чтобы продлить, обратитесь к администратору."
+        ),
+        Lang::En => format!(
+            "⏳ Your access expires in {left} ({date}). Your configs will then be \
+             deleted. Contact the administrator to extend it."
+        ),
+    }
+}
+pub fn user_expiry_warn_owner(lang: Lang, label: &str, expires_at: i64, now: i64) -> String {
+    let n = html_escape(label);
+    let left = fmt_left(lang, expires_at - now);
+    let date = fmt_date(expires_at);
+    match lang {
+        Lang::Ru => {
+            format!("⏳ У пользователя <b>{n}</b> срок доступа истекает через {left} ({date}).")
+        }
+        Lang::En => format!("⏳ Access of user <b>{n}</b> expires in {left} ({date})."),
+    }
+}
+pub fn user_expired_user(lang: Lang) -> String {
+    pick(
+        lang,
+        "⛔ Срок доступа истёк, ваши конфиги удалены. Чтобы продлить доступ, \
+         обратитесь к администратору.",
+        "⛔ Your access has expired and your configs have been deleted. Contact \
+         the administrator to extend it.",
+    )
+}
+/// `removed` — сколько конфигов удалено на этом тике (0 — их уже не было).
+pub fn user_expired_owner(lang: Lang, label: &str, removed: usize) -> String {
+    let n = html_escape(label);
+    match (lang, removed) {
+        (Lang::Ru, 0) => format!("⛔ У пользователя <b>{n}</b> истёк срок доступа."),
+        (Lang::Ru, k) => {
+            format!("⛔ У пользователя <b>{n}</b> истёк срок доступа, удалено конфигов: {k}.")
+        }
+        (Lang::En, 0) => format!("⛔ Access of user <b>{n}</b> has expired."),
+        (Lang::En, k) => {
+            format!("⛔ Access of user <b>{n}</b> has expired, configs deleted: {k}.")
+        }
+    }
+}
+/// Баннер над списком пользователей, пока стоит стоп сроков.
+pub fn users_hold_banner(lang: Lang) -> String {
+    pick(
+        lang,
+        "⏸ <b>Сроки приостановлены</b> после восстановления БД: предупреждения \
+         и удаление конфигов не выполняются. Проверьте сроки пользователей и \
+         нажмите «▶️ Возобновить сроки».",
+        "⏸ <b>Deadlines are paused</b> after the DB restore: no warnings and no \
+         config deletion. Check the users' deadlines and press \
+         «▶️ Resume deadlines».",
+    )
+}
+/// Приписка к итогу восстановления, когда поставлен стоп сроков.
+pub fn restore_users_hold(lang: Lang) -> String {
+    pick(
+        lang,
+        "⏸ Сроки пользователей приостановлены — проверьте раздел «Пользователи».",
+        "⏸ User deadlines are paused — check the «Users» section.",
+    )
+}
+pub fn users_expiry_resumed(lang: Lang) -> String {
+    pick(
+        lang,
+        "▶️ Сроки пользователей возобновлены.",
+        "▶️ User deadlines resumed.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

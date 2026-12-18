@@ -496,6 +496,12 @@ fn users_screen(
     } else {
         i18n::users_title(lang, users.len())
     };
+    let hold = store.users_expiry_hold();
+    let title = if hold {
+        format!("{}\n\n{title}", i18n::users_hold_banner(lang))
+    } else {
+        title
+    };
     let text = match note {
         Some(n) => format!("{n}\n\n{title}"),
         None => title,
@@ -506,7 +512,7 @@ fn users_screen(
         page,
         pages,
         store.active_user_invites(now) > 0,
-        store.users_expiry_hold(),
+        hold,
     );
     (text, kb)
 }
@@ -533,6 +539,14 @@ pub async fn show_users(
     page: usize,
 ) {
     render_users(bot, chat, msg_id, lang, store, page, None).await;
+}
+
+/// «▶️ Возобновить сроки»: снимает стоп после восстановления БД — со
+/// следующего тика задача сроков снова предупреждает и удаляет.
+pub async fn resume_expiry(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
+    store.set_users_expiry_hold(false);
+    let note = Some(i18n::users_expiry_resumed(lang));
+    render_users(bot, chat, msg_id, lang, store, 0, note).await;
 }
 
 /// Текст и клавиатура карточки пользователя; `note` — итог только что
@@ -1524,6 +1538,25 @@ esac
         assert!(!has_revoke(&store, 100 + crate::store::INVITE_TTL_SECS));
         assert_eq!(store.revoke_user_invites(), 1);
         assert!(!has_revoke(&store, 100));
+    }
+
+    #[test]
+    fn users_screen_shows_hold_banner_and_resume() {
+        let store = Store::open_in_memory();
+        store.add_user(10, "Ann", None, 1, 5);
+        let resume = |kb: &InlineKeyboardMarkup| {
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text == i18n::btn_users_resume(Lang::Ru))
+        };
+        let (text, kb) = users_screen(Lang::Ru, &store, 0, None, 100);
+        assert!(!text.contains("приостановлены") && !resume(&kb), "{text}");
+        store.set_users_expiry_hold(true);
+        let (text, kb) = users_screen(Lang::Ru, &store, 0, Some("итог".into()), 100);
+        assert!(text.starts_with("итог\n\n"), "{text}");
+        assert!(text.contains(&i18n::users_hold_banner(Lang::Ru)), "{text}");
+        assert!(resume(&kb));
     }
 
     #[test]
