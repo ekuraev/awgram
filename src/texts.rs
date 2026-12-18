@@ -164,6 +164,12 @@ pub fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Экранирование значения: `html_escape` плюс `"`, чтобы значение
+/// внутри `href="…"` не ломало атрибут.
+fn escape_value(s: &str) -> String {
+    html_escape(s).replace('"', "&quot;")
+}
+
 /// Убирает теги `<tg-emoji …>` и `</tg-emoji>`, оставляя внутренний текст.
 fn drop_emoji_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -268,7 +274,9 @@ const TAGS: [&str; 9] = [
 ];
 
 /// Ручной сканер разметки: белый список, атрибуты, вложенность, экранирование.
-fn validate_markup(s: &str) -> Result<(), TextError> {
+/// Возвращает нормализованный текст: имена тегов приводятся к нижнему регистру.
+fn validate_markup(s: &str) -> Result<String, TextError> {
+    let mut out = String::with_capacity(s.len());
     let mut stack: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < s.len() {
@@ -281,6 +289,7 @@ fn validate_markup(s: &str) -> Result<(), TextError> {
                     .iter()
                     .find(|e| rest.starts_with(**e))
                     .ok_or(TextError::Unescaped)?;
+                out.push_str(e);
                 i += e.len();
             }
             '<' => {
@@ -297,9 +306,10 @@ fn validate_markup(s: &str) -> Result<(), TextError> {
                     Some((n, a)) => (n, a.trim()),
                     None => (body, ""),
                 };
+                let lower = name.to_ascii_lowercase();
                 let name = TAGS
                     .iter()
-                    .find(|t| **t == name)
+                    .find(|t| **t == lower)
                     .ok_or_else(|| TextError::BadTag(name.to_string()))?;
                 if closing {
                     if !attrs.is_empty() {
@@ -312,13 +322,26 @@ fn validate_markup(s: &str) -> Result<(), TextError> {
                     check_attrs(name, attrs)?;
                     stack.push(name);
                 }
+                out.push('<');
+                if closing {
+                    out.push('/');
+                }
+                out.push_str(name);
+                if !attrs.is_empty() {
+                    out.push(' ');
+                    out.push_str(attrs);
+                }
+                out.push('>');
                 i += end + 1;
             }
-            _ => i += c.len_utf8(),
+            _ => {
+                out.push(c);
+                i += c.len_utf8();
+            }
         }
     }
     if stack.is_empty() {
-        Ok(())
+        Ok(out)
     } else {
         Err(TextError::Unbalanced)
     }
@@ -375,15 +398,14 @@ pub fn worst_len(slot: Slot, html: &str) -> usize {
 pub fn normalize(slot: Slot, html: &str) -> Result<String, TextError> {
     let text = drop_emoji_tags(html.trim());
     let text = if slot.plain() {
-        let t = html_escape(&unescape(&strip_tags(&text)));
+        let t = escape_value(&unescape(&strip_tags(&text)));
         let t = t.trim().to_string();
         if t.contains('\n') || t.contains('\r') {
             return Err(TextError::MultiLine);
         }
         t
     } else {
-        validate_markup(&text)?;
-        text
+        validate_markup(&text)?
     };
     if !visible(slot, &text, false).1 {
         return Err(TextError::Empty);
@@ -410,9 +432,9 @@ pub struct Vars<'a> {
 impl Vars<'_> {
     fn value(&self, v: Var) -> String {
         match v {
-            Var::Service => html_escape(self.service),
-            Var::Support => html_escape(self.support),
-            Var::Name => html_escape(
+            Var::Service => escape_value(self.service),
+            Var::Support => escape_value(self.support),
+            Var::Name => escape_value(
                 &self
                     .name
                     .unwrap_or_default()
@@ -421,7 +443,7 @@ impl Vars<'_> {
                     .collect::<String>(),
             ),
             Var::Limit => self.limit.map(|l| l.to_string()).unwrap_or_default(),
-            Var::Date => html_escape(self.date.unwrap_or_default()),
+            Var::Date => escape_value(self.date.unwrap_or_default()),
         }
     }
 }
@@ -622,5 +644,32 @@ mod tests {
             "A &amp; B"
         );
         assert_eq!(normalize(Slot::ServiceName, "A & B").unwrap(), "A &amp; B");
+    }
+
+    #[test]
+    fn fill_escapes_quote_inside_href() {
+        let v = Vars {
+            name: Some("a\"b"),
+            ..Default::default()
+        };
+        let out = fill(Slot::Welcome, "<a href=\"https://x.io/{name}\">x</a>", &v);
+        assert!(out.contains("a&quot;b"), "{out}");
+        assert!(!out.contains("a\"b"));
+    }
+
+    #[test]
+    fn plain_slot_escapes_quote_and_unescape_reverses() {
+        let stored = normalize(Slot::ServiceName, "A \"B\"").unwrap();
+        assert_eq!(stored, "A &quot;B&quot;");
+        assert_eq!(unescape(&stored), "A \"B\"");
+    }
+
+    #[test]
+    fn normalize_lowercases_tag_names() {
+        assert_eq!(normalize(Slot::Help, "<B>x</B>").unwrap(), "<b>x</b>");
+        assert_eq!(
+            normalize(Slot::Help, "<A href=\"https://x.io\">x</A>").unwrap(),
+            "<a href=\"https://x.io\">x</a>"
+        );
     }
 }
