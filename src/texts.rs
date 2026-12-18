@@ -142,7 +142,7 @@ impl LangMode {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextError {
     Empty,
     TooLong { len: usize, limit: usize },
@@ -588,6 +588,207 @@ pub fn pick<'a>(want: Lang, ru: Option<&'a str>, en: Option<&'a str>) -> Option<
         .or_else(|| other.0.map(|t| (t, other.1)))
 }
 
+// --- выгрузка и загрузка файлом ---
+
+/// Имя выгружаемого файла.
+pub const EXPORT_FILE: &str = "awgram-texts.toml";
+/// Наибольший размер загружаемого файла.
+pub const IMPORT_MAX_BYTES: usize = 64 * 1024;
+
+/// Одна правка из файла: `html == None` — очистить язык слота.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportItem {
+    pub slot: Slot,
+    pub lang: Lang,
+    pub html: Option<String>,
+}
+
+/// Разобранный и проверенный файл: правки и аудитория объявления (если есть).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Import {
+    pub items: Vec<ImportItem>,
+    pub audience: Option<Audience>,
+}
+
+/// Проблема в загруженном файле.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportError {
+    NotUtf8,
+    TooBig,
+    Syntax(String),
+    Version,
+    UnknownSlot(String),
+    UnknownKey {
+        slot: String,
+        key: String,
+    },
+    Text {
+        slot: Slot,
+        lang: Lang,
+        err: TextError,
+    },
+    Audience(String),
+}
+
+/// Итог сравнения файла с текущими текстами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportDiff {
+    pub changed: usize,
+    pub cleared: usize,
+    pub same: usize,
+}
+
+const FILE_LANGS: [(Lang, &str); 2] = [(Lang::Ru, "ru"), (Lang::En, "en")];
+const AUDIENCE_KEY: &str = "audience";
+
+/// TOML-строка значения (многострочное — тройными кавычками, как решит `toml`).
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// Все слоты на обоих языках (незаданные — `""`) и аудитория объявления.
+/// Срок объявления и режим языков в файл не входят.
+pub fn export_toml(store: &Store) -> String {
+    let mut out = String::from("version = 1\n");
+    for slot in Slot::ALL {
+        out.push_str(&format!("\n[{}]\n", slot.key()));
+        for (l, key) in FILE_LANGS {
+            let text = store.text(slot, l).unwrap_or_default();
+            out.push_str(&format!("{key} = {}\n", toml_str(&text)));
+        }
+        if slot == Slot::Motd {
+            let a = store.motd_meta().audience;
+            out.push_str(&format!("{AUDIENCE_KEY} = {}\n", toml_str(a.as_str())));
+        }
+    }
+    out
+}
+
+/// Разбор и проверка файла целиком. Любая ошибка — отказ; ошибки собираются все.
+pub fn parse_toml(bytes: &[u8]) -> Result<Import, Vec<ImportError>> {
+    if bytes.len() > IMPORT_MAX_BYTES {
+        return Err(vec![ImportError::TooBig]);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| vec![ImportError::NotUtf8])?;
+    // Блокноты Windows дописывают BOM в начало — он не часть файла.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut table: toml::Table =
+        toml::from_str(text).map_err(|e| vec![ImportError::Syntax(e.to_string())])?;
+    // Неизвестная версия — другой формат: остальное не проверяем.
+    match table.remove("version") {
+        Some(toml::Value::Integer(1)) => {}
+        _ => return Err(vec![ImportError::Version]),
+    }
+    let mut errors = Vec::new();
+    let mut imp = Import::default();
+    for key in table.keys().filter(|k| Slot::from_key(k).is_none()) {
+        errors.push(ImportError::UnknownSlot(key.clone()));
+    }
+    for slot in Slot::ALL {
+        let Some(value) = table.get(slot.key()) else {
+            continue;
+        };
+        let Some(section) = value.as_table() else {
+            errors.push(ImportError::Syntax(format!(
+                "`{}` must be a table",
+                slot.key()
+            )));
+            continue;
+        };
+        parse_section(slot, section, &mut imp, &mut errors);
+    }
+    if errors.is_empty() {
+        Ok(imp)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Таблица одного слота: языки (в порядке ru, en) и аудитория у объявления.
+fn parse_section(
+    slot: Slot,
+    section: &toml::Table,
+    imp: &mut Import,
+    errors: &mut Vec<ImportError>,
+) {
+    let known = |k: &str| {
+        FILE_LANGS.iter().any(|(_, key)| *key == k) || (slot == Slot::Motd && k == AUDIENCE_KEY)
+    };
+    for key in section.keys().filter(|k| !known(k)) {
+        errors.push(ImportError::UnknownKey {
+            slot: slot.key().to_string(),
+            key: key.clone(),
+        });
+    }
+    for (l, key) in FILE_LANGS {
+        let Some(value) = section.get(key) else {
+            continue;
+        };
+        let Some(raw) = value.as_str() else {
+            errors.push(ImportError::Syntax(format!(
+                "`{}.{key}` must be a string",
+                slot.key()
+            )));
+            continue;
+        };
+        if raw.is_empty() {
+            imp.items.push(ImportItem {
+                slot,
+                lang: l,
+                html: None,
+            });
+            continue;
+        }
+        match normalize(slot, raw) {
+            Ok(html) => imp.items.push(ImportItem {
+                slot,
+                lang: l,
+                html: Some(html),
+            }),
+            Err(err) => errors.push(ImportError::Text { slot, lang: l, err }),
+        }
+    }
+    if slot == Slot::Motd {
+        if let Some(value) = section.get(AUDIENCE_KEY) {
+            match value.as_str().and_then(Audience::parse) {
+                Some(a) => imp.audience = Some(a),
+                None => errors.push(ImportError::Audience(
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_string),
+                )),
+            }
+        }
+    }
+}
+
+/// Что сделает применение файла: сколько изменится, очистится и останется прежним.
+/// Смена аудитории объявления считается изменением.
+pub fn import_diff(store: &Store, imp: &Import) -> ImportDiff {
+    let mut d = ImportDiff {
+        changed: 0,
+        cleared: 0,
+        same: 0,
+    };
+    for item in &imp.items {
+        let current = store.text(item.slot, item.lang);
+        match (&item.html, current) {
+            (None, Some(_)) => d.cleared += 1,
+            (Some(new), Some(old)) if *new == old => d.same += 1,
+            (None, None) => d.same += 1,
+            (Some(_), _) => d.changed += 1,
+        }
+    }
+    if let Some(a) = imp.audience {
+        if a == store.motd_meta().audience {
+            d.same += 1;
+        } else {
+            d.changed += 1;
+        }
+    }
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +796,248 @@ mod tests {
 
     fn store() -> Store {
         Store::open_in_memory()
+    }
+
+    const LANGS: [Lang; 2] = [Lang::Ru, Lang::En];
+
+    #[test]
+    fn export_import_roundtrip_is_identity() {
+        let a = store();
+        let set = |slot, l, raw: &str| {
+            assert!(a.set_text(slot, l, &normalize(slot, raw).unwrap()));
+        };
+        set(Slot::ServiceName, Lang::Ru, "Nord \"VPN\" 'x' & co");
+        set(
+            Slot::Welcome,
+            Lang::Ru,
+            "Привет, {name}!\n\nСтрока «2» 🔥\n\"\"\" ''' \\ \t табы",
+        );
+        set(
+            Slot::Welcome,
+            Lang::En,
+            "<b>Hi</b> <a href=\"https://x.io/?a=1&amp;b=2\">x</a>",
+        );
+        set(Slot::Help, Lang::En, "line1\r\nline2\n<pre>code</pre>");
+        set(
+            Slot::Motd,
+            Lang::En,
+            "<tg-spoiler>s</tg-spoiler> &lt;tag&gt;",
+        );
+        a.set_motd_meta(&MotdMeta {
+            audience: Audience::Users,
+            expires_at: None,
+        });
+        let file = export_toml(&a);
+        let imp = parse_toml(file.as_bytes()).unwrap();
+        let b = store();
+        assert!(b.apply_texts_import(&imp));
+        for slot in Slot::ALL {
+            for l in LANGS {
+                assert_eq!(b.text(slot, l), a.text(slot, l), "{slot:?} {l:?}\n{file}");
+            }
+        }
+        assert_eq!(b.motd_meta().audience, Audience::Users);
+        let d = import_diff(&a, &imp);
+        assert_eq!((d.changed, d.cleared), (0, 0), "{d:?}");
+        // Все слоты в порядке Slot::ALL, у каждого оба языка.
+        let mut at = 0;
+        for slot in Slot::ALL {
+            let i = file[at..].find(&format!("[{}]", slot.key())).unwrap() + at;
+            at = i;
+        }
+        assert!(file.starts_with("version = 1\n"), "{file}");
+    }
+
+    #[test]
+    fn export_never_contains_expiry_or_mode() {
+        let s = store();
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::Admins,
+            expires_at: Some(1_700_000_000),
+        });
+        s.set_lang_mode(LangMode::Ru);
+        let file = export_toml(&s);
+        assert!(!file.contains("expires"), "{file}");
+        assert!(!file.contains("languages"), "{file}");
+        assert!(file.contains("audience = \"admins\""), "{file}");
+    }
+
+    #[test]
+    fn missing_key_untouched_empty_clears() {
+        let s = store();
+        s.set_text(Slot::Welcome, Lang::Ru, "р");
+        s.set_text(Slot::Welcome, Lang::En, "e");
+        s.set_text(Slot::Help, Lang::Ru, "h");
+        let imp = parse_toml(b"version = 1\n[welcome]\nru = \"\"\n").unwrap();
+        assert!(s.apply_texts_import(&imp));
+        assert_eq!(s.text(Slot::Welcome, Lang::Ru), None);
+        assert_eq!(s.text(Slot::Welcome, Lang::En).as_deref(), Some("e"));
+        assert_eq!(s.text(Slot::Help, Lang::Ru).as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn parse_stores_normalised_text() {
+        let imp = parse_toml(b"version = 1\n[help]\nen = \"  <B>x</B>  \"\n").unwrap();
+        assert_eq!(
+            imp.items,
+            vec![ImportItem {
+                slot: Slot::Help,
+                lang: Lang::En,
+                html: Some("<b>x</b>".into())
+            }]
+        );
+        assert_eq!(imp.audience, None);
+    }
+
+    #[test]
+    fn parse_rejects_bad_inputs() {
+        assert_eq!(parse_toml(&[0xff, 0xfe]), Err(vec![ImportError::NotUtf8]));
+        assert_eq!(
+            parse_toml(&vec![b' '; IMPORT_MAX_BYTES + 1]),
+            Err(vec![ImportError::TooBig])
+        );
+        assert!(matches!(
+            parse_toml(b"version = 1\n[motd").unwrap_err()[0],
+            ImportError::Syntax(_)
+        ));
+        assert_eq!(
+            parse_toml(b"[motd]\nru = \"x\"").unwrap_err(),
+            vec![ImportError::Version]
+        );
+        assert_eq!(
+            parse_toml(b"version = 2").unwrap_err(),
+            vec![ImportError::Version]
+        );
+        assert_eq!(
+            parse_toml(b"version = 1\n[nope]\nru = \"x\"").unwrap_err(),
+            vec![ImportError::UnknownSlot("nope".into())]
+        );
+    }
+
+    #[test]
+    fn parse_accepts_bom_and_rejects_wrong_types() {
+        assert!(parse_toml("\u{feff}version = 1\n".as_bytes()).is_ok());
+        assert!(matches!(
+            parse_toml(b"version = \"1\"").unwrap_err()[..],
+            [ImportError::Version]
+        ));
+        assert!(matches!(
+            parse_toml(b"version = 1\nhelp = \"x\"").unwrap_err()[..],
+            [ImportError::Syntax(_)]
+        ));
+        assert!(matches!(
+            parse_toml(b"version = 1\n[help]\nru = 5").unwrap_err()[..],
+            [ImportError::Syntax(_)]
+        ));
+    }
+
+    #[test]
+    fn parse_collects_all_text_errors() {
+        let file = b"version = 1\n[help]\nen = \"<b>x\"\n[denied]\nru = \"a < b\"\nen = \"ok\"\n";
+        assert_eq!(
+            parse_toml(file).unwrap_err(),
+            vec![
+                ImportError::Text {
+                    slot: Slot::Help,
+                    lang: Lang::En,
+                    err: TextError::Unbalanced
+                },
+                ImportError::Text {
+                    slot: Slot::Denied,
+                    lang: Lang::Ru,
+                    err: TextError::Unescaped
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_key_and_audience() {
+        assert_eq!(
+            parse_toml(b"version = 1\n[help]\nfr = \"x\"").unwrap_err(),
+            vec![ImportError::UnknownKey {
+                slot: "help".into(),
+                key: "fr".into()
+            }]
+        );
+        assert_eq!(
+            parse_toml(b"version = 1\n[help]\naudience = \"all\"").unwrap_err(),
+            vec![ImportError::UnknownKey {
+                slot: "help".into(),
+                key: "audience".into()
+            }]
+        );
+        assert_eq!(
+            parse_toml(b"version = 1\n[motd]\naudience = \"everyone\"").unwrap_err(),
+            vec![ImportError::Audience("everyone".into())]
+        );
+        // Аудитория при пустом объявлении — допустима.
+        let imp = parse_toml(b"version = 1\n[motd]\nru = \"\"\naudience = \"admins\"").unwrap();
+        assert_eq!(imp.audience, Some(Audience::Admins));
+    }
+
+    #[test]
+    fn import_refusal_changes_nothing() {
+        let s = store();
+        s.set_text(Slot::Help, Lang::Ru, "old");
+        let file = b"version = 1\n[help]\nru = \"new\"\n[denied]\nru = \"<x>\"\n";
+        assert!(parse_toml(file).is_err());
+        assert_eq!(s.text(Slot::Help, Lang::Ru).as_deref(), Some("old"));
+        assert_eq!(s.text(Slot::Denied, Lang::Ru), None);
+    }
+
+    #[test]
+    fn apply_preserves_motd_expiry() {
+        let s = store();
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::All,
+            expires_at: Some(9),
+        });
+        let imp = parse_toml(b"version = 1\n[motd]\naudience = \"users\"").unwrap();
+        assert!(s.apply_texts_import(&imp));
+        assert_eq!(
+            s.motd_meta(),
+            MotdMeta {
+                audience: Audience::Users,
+                expires_at: Some(9)
+            }
+        );
+        // Без аудитории в файле параметры объявления не трогаются.
+        let imp = parse_toml(b"version = 1\n[motd]\nru = \"\"\nen = \"\"").unwrap();
+        assert!(s.apply_texts_import(&imp));
+        assert_eq!(s.motd_meta().audience, Audience::Users);
+        assert_eq!(s.motd_meta().expires_at, Some(9));
+    }
+
+    #[test]
+    fn import_diff_counts() {
+        let s = store();
+        s.set_text(Slot::Help, Lang::Ru, "old");
+        s.set_text(Slot::Denied, Lang::Ru, "gone");
+        s.set_text(Slot::Welcome, Lang::En, "same");
+        let file =
+            b"version = 1\n[help]\nru = \"new\"\n[denied]\nru = \"\"\n[welcome]\nen = \"same\"\n";
+        let imp = parse_toml(file).unwrap();
+        assert_eq!(
+            import_diff(&s, &imp),
+            ImportDiff {
+                changed: 1,
+                cleared: 1,
+                same: 1
+            }
+        );
+        // Очистка пустого и прежняя аудитория — без изменений; новая аудитория — изменение.
+        let imp = parse_toml(b"version = 1\n[motd]\nru = \"\"\naudience = \"all\"").unwrap();
+        assert_eq!(
+            import_diff(&s, &imp),
+            ImportDiff {
+                changed: 0,
+                cleared: 0,
+                same: 2
+            }
+        );
+        let imp = parse_toml(b"version = 1\n[motd]\naudience = \"users\"").unwrap();
+        assert_eq!(import_diff(&s, &imp).changed, 1);
     }
 
     #[test]

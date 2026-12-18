@@ -10,19 +10,25 @@ use std::time::Duration;
 
 use teloxide::prelude::*;
 use teloxide::types::{
-    InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, MessageId, ParseMode,
+    InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageEntity, MessageId, ParseMode,
 };
 use teloxide::utils::render::Renderer;
 
-use crate::bot::handlers::{edit_or_send, now_epoch, Action};
+use crate::bot::handlers::{
+    download_bytes, edit_or_send, finish_below, now_epoch, progress, Action,
+};
 use crate::bot::users::user_is_expired;
 use crate::bot::State;
 use crate::i18n::{self, html_escape, lang_code, parse_lang, Lang};
 use crate::store::{EventKind, Store};
-use crate::texts::{self, Audience, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE};
+use crate::texts::{
+    self, Audience, Import, ImportError, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE,
+};
 
 /// Сколько видимых символов текста показывает карточка на язык.
 const CARD_EXCERPT: usize = 200;
+/// Сколько проблем файла перечисляется в отказе (остальные — «и ещё N»).
+const IMPORT_ERRORS_SHOWN: usize = 10;
 /// Сколько символов значения простого слота показывает строка списка.
 const SUMMARY_VALUE: usize = 40;
 /// Примерная дата в предпросмотре — через столько дней от сейчас.
@@ -271,6 +277,10 @@ pub fn list_menu(lang: Lang) -> InlineKeyboardMarkup {
                 .collect()
         })
         .collect();
+    rows.push(vec![
+        cb(&i18n::btn_texts_export(lang), "tx:out"),
+        cb(&i18n::btn_texts_import(lang), "tx:in"),
+    ]);
     rows.push(vec![cb(&i18n::btn_text_back(lang), "settings")]);
     InlineKeyboardMarkup::new(rows)
 }
@@ -368,6 +378,9 @@ pub fn parse_tx(rest: &str) -> Option<Action> {
         "expclr" => return Some(Action::MotdClearExpiry),
         "bc" => return Some(Action::MotdAskBroadcast),
         "bcgo" => return Some(Action::MotdBroadcast),
+        "out" => return Some(Action::TextsExport),
+        "in" => return Some(Action::TextsAskImport),
+        "inok" => return Some(Action::TextsImportApply),
         _ => {}
     }
     let (kind, arg) = rest.split_once(':')?;
@@ -399,6 +412,17 @@ fn with_notice(notice: Option<String>, text: String) -> String {
     }
 }
 
+/// Текст экрана списка слотов.
+fn list_text(store: &Store, lang: Lang) -> String {
+    let mode = store.lang_mode();
+    let now = now_epoch();
+    let lines: Vec<String> = Slot::ALL
+        .into_iter()
+        .map(|s| slot_summary(store, s, mode, lang, now))
+        .collect();
+    format!("{}\n\n{}", i18n::texts_title(lang, mode), lines.join("\n"))
+}
+
 /// Список слотов; `notice` — строка над ним (например, «предпросмотр устарел»).
 async fn show_list_with(
     bot: &Bot,
@@ -408,21 +432,8 @@ async fn show_list_with(
     store: &Store,
     notice: Option<String>,
 ) {
-    let mode = store.lang_mode();
-    let now = now_epoch();
-    let lines: Vec<String> = Slot::ALL
-        .into_iter()
-        .map(|s| slot_summary(store, s, mode, lang, now))
-        .collect();
-    let text = format!("{}\n\n{}", i18n::texts_title(lang, mode), lines.join("\n"));
-    edit_or_send(
-        bot,
-        chat,
-        msg_id,
-        with_notice(notice, text),
-        list_menu(lang),
-    )
-    .await;
+    let text = with_notice(notice, list_text(store, lang));
+    edit_or_send(bot, chat, msg_id, text, list_menu(lang)).await;
 }
 
 pub async fn show_card(
@@ -1055,6 +1066,168 @@ pub async fn broadcast(
     });
 }
 
+// --- выгрузка и загрузка файлом ---
+
+/// Клавиатура сводки загрузки.
+fn import_confirm_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        cb(&i18n::btn_texts_import_apply(lang), "tx:inok"),
+        cb(&i18n::btn_text_cancel(lang), "tx:cancel"),
+    ]])
+}
+
+/// Перечень проблем файла для отказа: первые `IMPORT_ERRORS_SHOWN`, дальше «и ещё N».
+pub fn import_errors_text(lang: Lang, errors: &[ImportError]) -> String {
+    let mut lines = vec![i18n::texts_import_refused(lang)];
+    lines.extend(
+        errors
+            .iter()
+            .take(IMPORT_ERRORS_SHOWN)
+            .map(|e| format!("• {}", i18n::import_error_line(lang, e))),
+    );
+    if errors.len() > IMPORT_ERRORS_SHOWN {
+        lines.push(i18n::texts_import_more(
+            lang,
+            errors.len() - IMPORT_ERRORS_SHOWN,
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Файл для «Применить»: только из текущей сводки (`ConfirmTextsImport` с тем
+/// же сообщением). Диалог закрыт или нажата старая сводка — `None`.
+pub fn import_confirm_of(state: State, pressed: MessageId) -> Option<Import> {
+    match state {
+        State::ConfirmTextsImport { import, summary } if summary == pressed => Some(import),
+        _ => None,
+    }
+}
+
+/// «📤 Выгрузить»: файл со всеми текстами, список — под ним.
+pub async fn export(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, store: &Store) {
+    let file =
+        InputFile::memory(texts::export_toml(store).into_bytes()).file_name(texts::EXPORT_FILE);
+    match bot.send_document(chat, file).await {
+        Ok(_) => finish_below(bot, chat, msg_id, list_text(store, lang), list_menu(lang)).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "файл текстов не отправлен");
+            let notice = Some(i18n::texts_export_failed(lang));
+            show_list_with(bot, chat, msg_id, lang, store, notice).await;
+        }
+    }
+}
+
+/// «📥 Загрузить»: просим файл.
+pub async fn ask_import(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang) -> State {
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        i18n::texts_import_prompt(lang),
+        cancel_menu(lang),
+    )
+    .await;
+    State::AwaitingTextsFile { prompt: msg_id }
+}
+
+/// Сообщение владельца в ожидании файла: размер, скачивание, разбор, сводка.
+/// Имя присланного файла ни для чего не используется — файл читается в память.
+pub async fn import_file(
+    bot: &Bot,
+    msg: &Message,
+    lang: Lang,
+    store: &Store,
+    prompt: MessageId,
+) -> State {
+    let chat = msg.chat.id;
+    let ask_again = |notice: String| {
+        let text = format!("{notice}\n\n{}", i18n::texts_import_prompt(lang));
+        async move { edit_or_send(bot, chat, prompt, text, cancel_menu(lang)).await }
+    };
+    let Some(doc) = msg.document() else {
+        ask_again(i18n::texts_import_need_file(lang)).await;
+        return State::AwaitingTextsFile { prompt };
+    };
+    // Размер — до скачивания: большой файл не тянем.
+    if doc.file.size as usize > texts::IMPORT_MAX_BYTES {
+        let notice = Some(import_errors_text(lang, &[ImportError::TooBig]));
+        show_list_with(bot, chat, prompt, lang, store, notice).await;
+        return State::Idle;
+    }
+    let pid = progress(bot, chat, prompt, i18n::upload_processing(lang)).await;
+    let bytes = match download_bytes(bot, &doc.file.id).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "файл текстов не скачан");
+            let text = format!(
+                "{}\n\n{}",
+                i18n::texts_import_download_failed(lang),
+                i18n::texts_import_prompt(lang)
+            );
+            edit_or_send(bot, chat, pid, text, cancel_menu(lang)).await;
+            return State::AwaitingTextsFile { prompt: pid };
+        }
+    };
+    match texts::parse_toml(&bytes) {
+        Err(errors) => {
+            let notice = Some(import_errors_text(lang, &errors));
+            show_list_with(bot, chat, pid, lang, store, notice).await;
+            State::Idle
+        }
+        Ok(import) => {
+            let diff = texts::import_diff(store, &import);
+            edit_or_send(
+                bot,
+                chat,
+                pid,
+                i18n::texts_import_summary(lang, &diff),
+                import_confirm_menu(lang),
+            )
+            .await;
+            State::ConfirmTextsImport {
+                import,
+                summary: pid,
+            }
+        }
+    }
+}
+
+/// «✅ Применить»: файл из текущей сводки — одной транзакцией; устаревшая
+/// сводка ничего не применяет.
+pub async fn apply_import(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+    state: State,
+) {
+    let Some(import) = import_confirm_of(state, msg_id) else {
+        let notice = Some(i18n::texts_import_stale(lang));
+        show_list_with(bot, chat, msg_id, lang, store, notice).await;
+        return;
+    };
+    // Итог считается на момент применения: тексты могли поменяться после сводки.
+    let diff = texts::import_diff(store, &import);
+    let notice = if store.apply_texts_import(&import) {
+        store.log_event(
+            now_epoch(),
+            EventKind::TextsImport,
+            None,
+            Some(uid),
+            Some(&format!(
+                "changed={} cleared={} same={}",
+                diff.changed, diff.cleared, diff.same
+            )),
+        );
+        i18n::texts_import_done(lang, &diff)
+    } else {
+        i18n::texts_import_failed(lang)
+    };
+    show_list_with(bot, chat, msg_id, lang, store, Some(notice)).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1247,6 +1420,87 @@ mod tests {
             prompt: MessageId(5),
         };
         assert_eq!(confirm_of(waiting, MessageId(5)), Confirm::Stale);
+    }
+
+    #[test]
+    fn import_confirm_checks_state_and_message() {
+        let imp = || texts::Import {
+            items: vec![],
+            audience: Some(Audience::Users),
+        };
+        let st = || State::ConfirmTextsImport {
+            import: imp(),
+            summary: MessageId(5),
+        };
+        assert_eq!(import_confirm_of(st(), MessageId(5)), Some(imp()));
+        // Старая сводка, закрытый диалог или ожидание файла — ничего не применяем.
+        assert_eq!(import_confirm_of(st(), MessageId(6)), None);
+        assert_eq!(import_confirm_of(State::Idle, MessageId(5)), None);
+        let waiting = State::AwaitingTextsFile {
+            prompt: MessageId(5),
+        };
+        assert_eq!(import_confirm_of(waiting, MessageId(5)), None);
+    }
+
+    #[test]
+    fn import_errors_text_is_capped_and_escaped() {
+        let errs: Vec<_> = (0..25)
+            .map(|i| texts::ImportError::UnknownSlot(format!("s{i}<")))
+            .collect();
+        let t = import_errors_text(Lang::Ru, &errs);
+        assert!(t.contains("s0&lt;") && t.contains("s9&lt;"), "{t}");
+        assert!(!t.contains("s10&lt;"), "{t}");
+        assert!(t.contains("15"), "{t}");
+        // Длинные значения из файла обрезаются: сообщение влезает в Telegram.
+        let huge = "x".repeat(5000);
+        let mut errs = vec![
+            texts::ImportError::Syntax(huge.clone()),
+            texts::ImportError::UnknownKey {
+                slot: "help".into(),
+                key: huge.clone(),
+            },
+            texts::ImportError::Audience(huge.clone()),
+            texts::ImportError::UnknownSlot(huge.clone()),
+        ];
+        errs.extend((0..10).map(|_| texts::ImportError::Text {
+            slot: Slot::Help,
+            lang: Lang::En,
+            err: TextError::BadLink(huge.clone()),
+        }));
+        for l in [Lang::Ru, Lang::En] {
+            let t = import_errors_text(l, &errs);
+            assert!(t.chars().count() < 4000, "{}", t.chars().count());
+        }
+        let one = import_errors_text(Lang::En, &[texts::ImportError::Version]);
+        assert!(!one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn list_menu_has_file_buttons() {
+        let data: Vec<String> = list_menu(Lang::Ru)
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(data.contains(&"tx:out".to_string()), "{data:?}");
+        assert!(data.contains(&"tx:in".to_string()), "{data:?}");
+        let confirm: Vec<String> = import_confirm_menu(Lang::En)
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            confirm,
+            vec!["tx:inok".to_string(), "tx:cancel".to_string()]
+        );
     }
 
     #[test]

@@ -192,6 +192,12 @@ pub enum Action {
     MotdAskBroadcast,
     /// Подтверждённая рассылка объявления.
     MotdBroadcast,
+    /// «📤 Выгрузить»: все тексты файлом.
+    TextsExport,
+    /// «📥 Загрузить»: просим файл текстов.
+    TextsAskImport,
+    /// «✅ Применить» сводки загрузки.
+    TextsImportApply,
     Unknown,
 }
 
@@ -1105,11 +1111,27 @@ async fn download_document(
     Ok(())
 }
 
+/// Скачивает присланный документ в память (размер проверен до вызова).
+pub(super) async fn download_bytes(
+    bot: &Bot,
+    file_id: &teloxide::types::FileId,
+) -> crate::error::Result<Vec<u8>> {
+    let file = bot
+        .get_file(file_id.clone())
+        .await
+        .map_err(|e| crate::error::Error::Telegram(e.to_string()))?;
+    let mut buf = Vec::new();
+    bot.download_file(&file.path, &mut buf)
+        .await
+        .map_err(|e| crate::error::Error::Telegram(e.to_string()))?;
+    Ok(buf)
+}
+
 /// Итоговый экран ПОСЛЕ выдачи файлов: удаляет сообщение-источник и отправляет
 /// результат вниз. Редактирование тут не годится — клавиатура осталась бы над
 /// присланными файлами; delete+send держит её под ними, и при этом чат не
 /// растёт: одно сообщение ушло, одно пришло.
-async fn finish_below(
+pub(super) async fn finish_below(
     bot: &Bot,
     chat: ChatId,
     msg_id: MessageId,
@@ -1380,7 +1402,10 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
         | MotdAskExpiry
         | MotdClearExpiry
         | MotdAskBroadcast
-        | MotdBroadcast => role.is_owner(),
+        | MotdBroadcast
+        | TextsExport
+        | TextsAskImport
+        | TextsImportApply => role.is_owner(),
     }
 }
 
@@ -1972,6 +1997,7 @@ async fn message_handler(
         State::AwaitingText { .. }
         | State::ConfirmText { .. }
         | State::AwaitingMotdExpiry { .. }
+        | State::AwaitingTextsFile { .. }
             if editor::classify_input(msg.text()) == editor::Input::Leave =>
         {
             State::Idle
@@ -2115,6 +2141,14 @@ async fn message_handler(
                 .unwrap_or_default();
             let next =
                 editor::text_input(&bot, &msg, lang, &settings, slot, l, prompt, &name).await;
+            dialogue.update(next).await?;
+        }
+        State::AwaitingTextsFile { prompt } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            let next = editor::import_file(&bot, &msg, lang, &settings, prompt).await;
             dialogue.update(next).await?;
         }
         State::AwaitingMotdExpiry { prompt } => {
@@ -6468,6 +6502,19 @@ async fn callback_handler(
             dialogue.update(State::Idle).await?;
             editor::broadcast(&bot, chat, msg_id, lang, &settings, uid, &cfg.admin_ids).await;
         }
+        Action::TextsExport => {
+            dialogue.update(State::Idle).await?;
+            editor::export(&bot, chat, msg_id, lang, &settings).await;
+        }
+        Action::TextsAskImport => {
+            let next = editor::ask_import(&bot, chat, msg_id, lang).await;
+            dialogue.update(next).await?;
+        }
+        Action::TextsImportApply => {
+            let state = dialogue.get().await?.unwrap_or_default();
+            dialogue.update(State::Idle).await?;
+            editor::apply_import(&bot, chat, msg_id, lang, &settings, uid, state).await;
+        }
         Action::Unknown => {
             edit_or_send(
                 &bot,
@@ -7594,6 +7641,9 @@ mod tests {
             MotdClearExpiry,
             MotdAskBroadcast,
             MotdBroadcast,
+            TextsExport,
+            TextsAskImport,
+            TextsImportApply,
             Unknown,
         ];
 
@@ -7723,6 +7773,7 @@ mod tests {
                 UserExpiryAdd(_, _) | AssignTo(_, _) => {}
                 Texts | TextSave | TextRedo | TextCancel | MotdAudience | MotdAskExpiry
                 | MotdClearExpiry | MotdAskBroadcast | MotdBroadcast => {}
+                TextsExport | TextsAskImport | TextsImportApply => {}
                 TextSlot(_) | TextAskReset(_) | TextReset(_) => {}
                 TextEdit(_, _) | TextPreview(_, _) => {}
                 Unknown => {}
@@ -7964,6 +8015,9 @@ mod tests {
             (Action::MotdClearExpiry, true, false),
             (Action::MotdAskBroadcast, true, false),
             (Action::MotdBroadcast, true, false),
+            (Action::TextsExport, true, false),
+            (Action::TextsAskImport, true, false),
+            (Action::TextsImportApply, true, false),
             (Action::NetExitOffAsk, true, false),
             (Action::NetExitRun(None), true, false),
             (
@@ -8433,6 +8487,9 @@ mod tests {
         assert_eq!(parse_callback("tx:expclr"), Action::MotdClearExpiry);
         assert_eq!(parse_callback("tx:bc"), Action::MotdAskBroadcast);
         assert_eq!(parse_callback("tx:bcgo"), Action::MotdBroadcast);
+        assert_eq!(parse_callback("tx:out"), Action::TextsExport);
+        assert_eq!(parse_callback("tx:in"), Action::TextsAskImport);
+        assert_eq!(parse_callback("tx:inok"), Action::TextsImportApply);
         // Неизвестное — как прочие неизвестные callback.
         for bad in [
             "tx:e:nope:en",
@@ -8465,6 +8522,9 @@ mod tests {
             Action::MotdClearExpiry,
             Action::MotdAskBroadcast,
             Action::MotdBroadcast,
+            Action::TextsExport,
+            Action::TextsAskImport,
+            Action::TextsImportApply,
         ];
         for a in &actions {
             assert!(authorize(a, &Role::Owner, &store, 1), "owner: {a:?}");

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
 use crate::store::Store;
-use crate::texts::{LangMode, MotdMeta, Slot};
+use rusqlite::OptionalExtension;
+
+use crate::texts::{Import, LangMode, MotdMeta, Slot};
 use crate::vpn::model::ClientFilter;
 
 /// Формат старого state.json — только для одноразовой миграции.
@@ -193,6 +195,58 @@ impl Store {
     }
     pub fn set_motd_meta(&self, m: &MotdMeta) -> bool {
         self.try_set_json("motd_meta", m)
+    }
+
+    /// Применяет загруженный файл одной транзакцией: тексты пишутся или
+    /// удаляются, аудитория объявления меняется (срок сохраняется). false —
+    /// ошибка БД (в лог), ничего не изменилось.
+    pub fn apply_texts_import(&self, imp: &Import) -> bool {
+        let res = self.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            for item in &imp.items {
+                let key = Self::text_key(item.slot, item.lang);
+                match &item.html {
+                    Some(html) => {
+                        let json = serde_json::to_string(html).expect("строка сериализуема");
+                        tx.execute(
+                            "INSERT INTO settings(key,value) VALUES(?1,?2)
+                             ON CONFLICT(key) DO UPDATE SET value=?2",
+                            rusqlite::params![key, json],
+                        )?;
+                    }
+                    None => {
+                        tx.execute("DELETE FROM settings WHERE key=?1", [&key])?;
+                    }
+                }
+            }
+            if let Some(audience) = imp.audience {
+                // Параметры читаются внутри транзакции: срок берётся актуальный.
+                let mut meta: MotdMeta = tx
+                    .query_row(
+                        "SELECT value FROM settings WHERE key='motd_meta'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|v| serde_json::from_str(&v).ok())
+                    .unwrap_or_default();
+                meta.audience = audience;
+                let json = serde_json::to_string(&meta).expect("параметры сериализуемы");
+                tx.execute(
+                    "INSERT INTO settings(key,value) VALUES('motd_meta',?1)
+                     ON CONFLICT(key) DO UPDATE SET value=?1",
+                    [json],
+                )?;
+            }
+            tx.commit()
+        });
+        match res {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "не удалось применить файл текстов");
+                false
+            }
+        }
     }
 
     /// Отметка «приветствие ещё не показано» для нового пользователя.

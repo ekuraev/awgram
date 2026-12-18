@@ -201,6 +201,16 @@ pub enum State {
     AwaitingMotdExpiry {
         prompt: MessageId,
     },
+    /// Ждём файл текстов (`awgram-texts.toml`).
+    AwaitingTextsFile {
+        prompt: MessageId,
+    },
+    /// Сводка загрузки показана; `import` применяется только по кнопке
+    /// «Применить» именно этой сводки (`summary` — id её сообщения).
+    ConfirmTextsImport {
+        import: crate::texts::Import,
+        summary: MessageId,
+    },
 }
 
 #[cfg(test)]
@@ -285,6 +295,11 @@ mod tests {
             preview: p,
         };
         let _ = State::AwaitingMotdExpiry { prompt: p };
+        let _ = State::AwaitingTextsFile { prompt: p };
+        let _ = State::ConfirmTextsImport {
+            import: crate::texts::Import::default(),
+            summary: p,
+        };
     }
 
     #[test]

@@ -4278,6 +4278,173 @@ pub fn motd_broadcast_report(lang: Lang, sent: usize, failed: usize) -> String {
     }
 }
 
+// --- выгрузка и загрузка текстов файлом ---
+
+/// Сколько символов значения из файла показывать в перечне проблем.
+const IMPORT_VALUE_MAX: usize = 60;
+/// Сколько символов сообщения разборщика TOML показывать.
+const IMPORT_SYNTAX_MAX: usize = 300;
+
+/// Значение из файла для показа: обрезано и экранировано.
+fn file_value(s: &str, max: usize) -> String {
+    html_escape(&cut(s, max))
+}
+
+pub fn btn_texts_export(lang: Lang) -> String {
+    pick(lang, "📤 Выгрузить", "📤 Export")
+}
+pub fn btn_texts_import(lang: Lang) -> String {
+    pick(lang, "📥 Загрузить", "📥 Import")
+}
+pub fn btn_texts_import_apply(lang: Lang) -> String {
+    pick(lang, "✅ Применить", "✅ Apply")
+}
+pub fn texts_import_prompt(lang: Lang) -> String {
+    pick(
+        lang,
+        "📥 Пришлите файл awgram-texts.toml (до 64 КБ).\nСлот или язык, которых нет в файле, не меняются; пустая строка очищает язык. Срок объявления и режим языков файл не трогает.",
+        "📥 Send the awgram-texts.toml file (up to 64 KB).\nSlots or languages missing from the file stay as they are; an empty string clears that language. The announcement end date and the language mode are not touched.",
+    )
+}
+pub fn texts_import_need_file(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Нужен файл — пришлите его документом.",
+        "⚠️ A file is needed — send it as a document.",
+    )
+}
+pub fn texts_import_refused(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Файл не принят, ничего не изменено:",
+        "⚠️ The file was rejected, nothing changed:",
+    )
+}
+/// Хвост перечня проблем: «и ещё N».
+pub fn texts_import_more(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Ru => format!("…и ещё {n}"),
+        Lang::En => format!("…and {n} more"),
+    }
+}
+/// Одна проблема файла (без маркера списка).
+pub fn import_error_line(lang: Lang, e: &crate::texts::ImportError) -> String {
+    use crate::texts::{ImportError, TextError};
+    match e {
+        ImportError::NotUtf8 => pick(lang, "файл не в кодировке UTF-8.", "the file is not UTF-8."),
+        ImportError::TooBig => pick(lang, "файл больше 64 КБ.", "the file is larger than 64 KB."),
+        ImportError::Syntax(m) => match lang {
+            Lang::Ru => format!(
+                "файл не разобран как TOML: <code>{}</code>",
+                file_value(m, IMPORT_SYNTAX_MAX)
+            ),
+            Lang::En => format!(
+                "the file is not valid TOML: <code>{}</code>",
+                file_value(m, IMPORT_SYNTAX_MAX)
+            ),
+        },
+        ImportError::Version => pick(
+            lang,
+            "нет строки version = 1 или версия неизвестна.",
+            "version = 1 is missing or the version is unknown.",
+        ),
+        ImportError::UnknownSlot(k) => match lang {
+            Lang::Ru => format!("неизвестный слот [{}].", file_value(k, IMPORT_VALUE_MAX)),
+            Lang::En => format!("unknown slot [{}].", file_value(k, IMPORT_VALUE_MAX)),
+        },
+        ImportError::UnknownKey { slot, key } => {
+            let (slot, key) = (
+                file_value(slot, IMPORT_VALUE_MAX),
+                file_value(key, IMPORT_VALUE_MAX),
+            );
+            match lang {
+                Lang::Ru => format!("[{slot}]: неизвестный ключ «{key}»."),
+                Lang::En => format!("[{slot}]: unknown key “{key}”."),
+            }
+        }
+        ImportError::Text { slot, lang: l, err } => {
+            // Значения внутри ошибки — из файла: обрезаем, чтобы перечень
+            // уместился в одно сообщение.
+            let err = match err {
+                TextError::BadTag(t) => TextError::BadTag(cut(t, IMPORT_VALUE_MAX)),
+                TextError::BadLink(t) => TextError::BadLink(cut(t, IMPORT_VALUE_MAX)),
+                other => other.clone(),
+            };
+            format!(
+                "{} · {}: {}",
+                slot_title(lang, *slot),
+                lang_code(*l),
+                text_error_reason(lang, &err)
+            )
+        }
+        ImportError::Audience(v) => match lang {
+            Lang::Ru => format!(
+                "[motd]: аудитория «{}» — нужно all, users или admins.",
+                file_value(v, IMPORT_VALUE_MAX)
+            ),
+            Lang::En => format!(
+                "[motd]: audience “{}” — must be all, users or admins.",
+                file_value(v, IMPORT_VALUE_MAX)
+            ),
+        },
+    }
+}
+/// Обрезка без экранирования (экранирует потом `text_error_reason`).
+fn cut(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+/// Сводка перед применением файла.
+pub fn texts_import_summary(lang: Lang, d: &crate::texts::ImportDiff) -> String {
+    let (c, x, s) = (d.changed, d.cleared, d.same);
+    match lang {
+        Lang::Ru => format!(
+            "📥 Файл проверен.\nИзменится: {c}\nОчистится: {x}\nБез изменений: {s}\n\nПрименить?"
+        ),
+        Lang::En => format!(
+            "📥 The file is checked.\nWill change: {c}\nWill be cleared: {x}\nUnchanged: {s}\n\nApply?"
+        ),
+    }
+}
+pub fn texts_import_done(lang: Lang, d: &crate::texts::ImportDiff) -> String {
+    let (c, x) = (d.changed, d.cleared);
+    match lang {
+        Lang::Ru => format!("✅ Файл применён: изменено {c}, очищено {x}."),
+        Lang::En => format!("✅ The file is applied: {c} changed, {x} cleared."),
+    }
+}
+pub fn texts_import_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось применить файл — ничего не изменено.",
+        "⚠️ Could not apply the file — nothing changed.",
+    )
+}
+pub fn texts_import_stale(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Эта сводка устарела — файл не применён. Загрузите его заново.",
+        "⚠️ This summary is outdated — the file was not applied. Upload it again.",
+    )
+}
+pub fn texts_export_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось отправить файл текстов.",
+        "⚠️ Could not send the texts file.",
+    )
+}
+pub fn texts_import_download_failed(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Не удалось скачать файл — пришлите его ещё раз.",
+        "⚠️ Could not download the file — send it again.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4623,6 +4790,53 @@ mod tests {
                 assert!(motd_broadcast_started(l, 7).contains('7'));
                 let r = motd_broadcast_report(l, 12, 3);
                 assert!(r.contains("12") && r.contains('3'), "{r}");
+                assert!(!btn_texts_export(l).is_empty());
+                assert!(!btn_texts_import(l).is_empty());
+                assert!(!btn_texts_import_apply(l).is_empty());
+                assert!(!texts_import_prompt(l).is_empty());
+                assert!(!texts_import_need_file(l).is_empty());
+                assert!(!texts_import_refused(l).is_empty());
+                assert!(texts_import_more(l, 15).contains("15"));
+                let d = crate::texts::ImportDiff {
+                    changed: 11,
+                    cleared: 22,
+                    same: 33,
+                };
+                let sm = texts_import_summary(l, &d);
+                assert!(
+                    sm.contains("11") && sm.contains("22") && sm.contains("33"),
+                    "{sm}"
+                );
+                let dn = texts_import_done(l, &d);
+                assert!(dn.contains("11") && dn.contains("22"), "{dn}");
+                assert!(!texts_import_failed(l).is_empty());
+                assert!(!texts_import_stale(l).is_empty());
+                assert!(!texts_export_failed(l).is_empty());
+                assert!(!texts_import_download_failed(l).is_empty());
+                {
+                    use crate::texts::ImportError as E;
+                    for e in [
+                        E::NotUtf8,
+                        E::TooBig,
+                        E::Syntax("s<".into()),
+                        E::Version,
+                        E::UnknownSlot("x<".into()),
+                        E::UnknownKey {
+                            slot: "help".into(),
+                            key: "k<".into(),
+                        },
+                        E::Text {
+                            slot: Slot::Help,
+                            lang: Lang::En,
+                            err: TextError::Empty,
+                        },
+                        E::Audience("a<".into()),
+                    ] {
+                        let line = import_error_line(l, &e);
+                        assert!(!line.is_empty(), "{line}");
+                        assert!(!line.contains("x<") && !line.contains("k<"), "{line}");
+                    }
+                }
             }
             assert!(!ask_client_name(l, true).is_empty());
             assert!(!ask_expiry(l).is_empty());
