@@ -792,6 +792,7 @@ pub fn clients_list(
     current_filter: ClientFilter,
     is_owner: bool,
     scope_label: Option<&str>,
+    user_owned: &std::collections::HashSet<String>,
 ) -> InlineKeyboardMarkup {
     if per_page == 0 {
         return InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_back(lang), "menu")]]);
@@ -809,9 +810,15 @@ pub fn clients_list(
             // (last_handshake есть только в stats --json, не в list --json).
             let hs = format_handshake_compact(lang, now, c.last_handshake.unwrap_or(0));
             let exp = expiries.get(i).copied().unwrap_or(Expiry::Never);
+            // 👤 — конфиг принадлежит пользователю, а не самому владельцу.
+            let who = if user_owned.contains(&c.name) {
+                "👤 "
+            } else {
+                ""
+            };
             let label = match crate::vpn::model::format_expiry_badge(lang, now, exp) {
-                Some(badge) => format!("{mark} {} · {hs} {badge}", c.name),
-                None => format!("{mark} {} · {hs}", c.name),
+                Some(badge) => format!("{who}{mark} {} · {hs} {badge}", c.name),
+                None => format!("{who}{mark} {} · {hs}", c.name),
             };
             vec![cb(&label, &format!("client:{}", c.name))]
         })
@@ -955,10 +962,20 @@ pub fn allowed_ips_menu(
     InlineKeyboardMarkup::new(rows)
 }
 
+/// Чей конфиг: ничей, в группе или у пользователя. От этого зависят кнопки
+/// «Передать пользователю» / «Забрать» / «Группа» на карточке владельца.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardOwnership {
+    Free,
+    InGroup,
+    User,
+}
+
 pub fn client_card(
     lang: Lang,
     name: &str,
     is_owner: bool,
+    ownership: CardOwnership,
     caps: &crate::vpn::InstallerCaps,
 ) -> InlineKeyboardMarkup {
     let conf_txt = match lang {
@@ -1001,13 +1018,44 @@ pub fn client_card(
         util_row.push(cb(&i18n::btn_expiry_edit(lang), &format!("xp:{name}")));
     }
     rows.push(util_row);
-    if is_owner {
+    // Конфиг пользователя в группу не переносится: у него уже есть хозяин.
+    if is_owner && ownership != CardOwnership::User {
         rows.push(vec![cb(
             &i18n::btn_client_move(lang),
             &format!("gmove:{name}"),
         )]);
     }
+    if is_owner {
+        match ownership {
+            CardOwnership::Free => {
+                rows.push(vec![cb(&i18n::btn_assign(lang), &format!("ua:{name}"))])
+            }
+            CardOwnership::User => {
+                rows.push(vec![cb(&i18n::btn_unassign(lang), &format!("uun:{name}"))])
+            }
+            CardOwnership::InGroup => {}
+        }
+    }
     rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Выбор пользователя для передачи конфига `name` (`uat:{id}:{name}`).
+pub fn assign_pick_menu(
+    lang: Lang,
+    name: &str,
+    users: &[crate::store::UserRow],
+) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = users
+        .iter()
+        .map(|u| {
+            vec![cb(
+                &format!("👤 {}", i18n::user_label(u)),
+                &format!("uat:{}:{name}", u.user_id),
+            )]
+        })
+        .collect();
+    rows.push(vec![cb(&i18n::btn_back(lang), &format!("client:{name}"))]);
     InlineKeyboardMarkup::new(rows)
 }
 
@@ -1236,6 +1284,64 @@ pub fn backup_notice_menu(lang: Lang) -> InlineKeyboardMarkup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_card_ownership_buttons() {
+        let caps = no_caps();
+        let d = |owner: bool, o: CardOwnership| {
+            all_callback_data(&client_card(Lang::Ru, "x", owner, o, &caps))
+        };
+        let has = |v: &[String], k: &str| v.contains(&k.to_string());
+        let free = d(true, CardOwnership::Free);
+        assert!(has(&free, "ua:x") && has(&free, "gmove:x") && !has(&free, "uun:x"));
+        let user = d(true, CardOwnership::User);
+        assert!(has(&user, "uun:x") && !has(&user, "ua:x") && !has(&user, "gmove:x"));
+        let grp = d(true, CardOwnership::InGroup);
+        assert!(!has(&grp, "ua:x") && !has(&grp, "uun:x") && has(&grp, "gmove:x"));
+        for o in [
+            CardOwnership::Free,
+            CardOwnership::InGroup,
+            CardOwnership::User,
+        ] {
+            let v = d(false, o);
+            assert!(!has(&v, "ua:x") && !has(&v, "uun:x"));
+        }
+    }
+
+    #[test]
+    fn clients_list_marks_user_configs() {
+        let c = |n: &str| Client {
+            name: n.into(),
+            ip: String::new(),
+            client_ipv6: String::new(),
+            status: String::new(),
+            status_code: "active".into(),
+            rx: 0,
+            tx: 0,
+            last_handshake: None,
+            expires_at: None,
+            expires_at_error: None,
+        };
+        let owned: std::collections::HashSet<String> = ["u".to_string()].into();
+        let texts = all_button_texts(&clients_list(
+            Lang::Ru,
+            &[c("u"), c("m")],
+            &[],
+            0,
+            0,
+            10,
+            ClientFilter::All,
+            true,
+            None,
+            &owned,
+        ));
+        assert!(texts
+            .iter()
+            .any(|t| t.starts_with("👤 ") && t.contains(" u ")));
+        assert!(!texts
+            .iter()
+            .any(|t| t.starts_with("👤 ") && t.contains(" m ")));
+    }
+
     use super::*;
 
     /// Инсталлер без новых команд (`rename`, `expiry` …).
@@ -1302,7 +1408,13 @@ mod tests {
 
     #[test]
     fn client_card_has_modify_button() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        let data = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(data.contains(&"mod:alice".to_string()));
     }
 
@@ -1333,7 +1445,13 @@ mod tests {
 
     #[test]
     fn client_card_encodes_name() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
+        let data = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            false,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(data.contains(&"conf:alice".to_string()));
         assert!(data.contains(&"regen:alice".to_string()));
     }
@@ -1375,6 +1493,7 @@ mod tests {
             ClientFilter::All,
             true,
             None,
+            &Default::default(),
         ));
         assert!(data.contains(&"regen_all".to_string()));
     }
@@ -1406,6 +1525,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(
             data.contains(&"page:0".to_string()),
@@ -1440,6 +1560,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         );
         // nav-ряд — первый после клиентских (8 клиентов на странице → ряд с индексом 8).
         let nav_row = &kb.inline_keyboard[8];
@@ -1483,6 +1604,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         );
         // Страница 2: клиентские ряды 16..23 (8 шт.) → nav-ряд с индексом 8.
         let nav_row = &kb.inline_keyboard[8];
@@ -1550,6 +1672,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(data.contains(&"client:a".to_string()));
         assert!(data.contains(&"client:b".to_string()));
@@ -1569,6 +1692,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         );
         let data_empty = all_callback_data(&kb_empty);
         assert_eq!(
@@ -1614,6 +1738,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         );
         let data_filled = all_callback_data(&kb_filled);
         assert_eq!(
@@ -1663,6 +1788,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(
             texts
@@ -1731,6 +1857,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(
             texts.iter().any(|t| t.starts_with("🟢 online")),
@@ -1787,6 +1914,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(
             texts
@@ -1828,6 +1956,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(data.contains(&"listfilter:all".to_string()));
         assert!(data.contains(&"listfilter:online".to_string()));
@@ -1860,6 +1989,7 @@ mod tests {
             ClientFilter::Online,
             false,
             None,
+            &Default::default(),
         ));
         assert!(
             texts_online
@@ -1903,6 +2033,7 @@ mod tests {
             ClientFilter::All,
             true,
             None,
+            &Default::default(),
         ));
         assert!(with_scope.contains(&"gscope".to_string()));
         let without_scope = all_callback_data(&clients_list(
@@ -1915,6 +2046,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(!without_scope.contains(&"gscope".to_string()));
     }
@@ -1945,6 +2077,7 @@ mod tests {
             ClientFilter::All,
             true,
             None,
+            &Default::default(),
         ));
         assert!(owner.contains(&"regen_all".to_string()));
         let ga = all_callback_data(&clients_list(
@@ -1957,6 +2090,7 @@ mod tests {
             ClientFilter::All,
             false,
             None,
+            &Default::default(),
         ));
         assert!(!ga.contains(&"regen_all".to_string()));
     }
@@ -1969,14 +2103,32 @@ mod tests {
             rename: true,
             ..Default::default()
         };
-        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &caps));
+        let owner = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &caps,
+        ));
         assert!(owner.contains(&"ren:alice".to_string()));
-        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &caps));
+        let ga = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            false,
+            CardOwnership::Free,
+            &caps,
+        ));
         assert!(ga.contains(&"ren:alice".to_string()));
-        let old = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        let old = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(!old.contains(&"ren:alice".to_string()));
         // Кнопка — в строке «Истории», а не отдельной строкой.
-        let kb = client_card(Lang::Ru, "alice", false, &caps);
+        let kb = client_card(Lang::Ru, "alice", false, CardOwnership::Free, &caps);
         let row = kb
             .inline_keyboard
             .iter()
@@ -1991,11 +2143,29 @@ mod tests {
             expiry: true,
             ..Default::default()
         };
-        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &caps));
+        let owner = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &caps,
+        ));
         assert!(owner.contains(&"xp:alice".to_string()));
-        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &caps));
+        let ga = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            false,
+            CardOwnership::Free,
+            &caps,
+        ));
         assert!(ga.contains(&"xp:alice".to_string()));
-        let old = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        let old = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(!old.contains(&"xp:alice".to_string()));
     }
 
@@ -2023,10 +2193,22 @@ mod tests {
     fn client_card_modify_and_move_only_for_owner() {
         // «Изменить» и «Перенести» — owner-only: групповому админу обе кнопки
         // не показываются (их Action'ы и так гейтятся ролью).
-        let owner = all_callback_data(&client_card(Lang::Ru, "alice", true, &no_caps()));
+        let owner = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            true,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(owner.contains(&"mod:alice".to_string()));
         assert!(owner.contains(&"gmove:alice".to_string()));
-        let ga = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
+        let ga = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            false,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(!ga.contains(&"mod:alice".to_string()));
         assert!(!ga.contains(&"gmove:alice".to_string()));
     }
@@ -2096,6 +2278,7 @@ mod tests {
             ClientFilter::All,
             true,
             Some("family"),
+            &Default::default(),
         );
         assert_eq!(label_of(&kb, "gscope").unwrap(), "🗂 family");
         let kb = clients_list(
@@ -2108,6 +2291,7 @@ mod tests {
             ClientFilter::All,
             true,
             None,
+            &Default::default(),
         );
         assert_eq!(label_of(&kb, "gscope").unwrap(), "🗂");
         // Пустая выборка — та же индикация.
@@ -2146,7 +2330,13 @@ mod tests {
 
     #[test]
     fn client_card_has_four_artifact_buttons() {
-        let data = all_callback_data(&client_card(Lang::Ru, "alice", false, &no_caps()));
+        let data = all_callback_data(&client_card(
+            Lang::Ru,
+            "alice",
+            false,
+            CardOwnership::Free,
+            &no_caps(),
+        ));
         assert!(data.contains(&"conf:alice".to_string()));
         assert!(data.contains(&"qr:alice".to_string()));
         assert!(data.contains(&"uri:alice".to_string()));

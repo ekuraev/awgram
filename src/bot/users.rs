@@ -35,6 +35,16 @@ pub fn user_is_expired(u: &UserRow, now: i64) -> bool {
     u.expires_at.is_some_and(|e| e <= now)
 }
 
+/// Можно ли передать существующий конфиг `name` пользователю `uid`: клиент
+/// жив и ничей (ни в группе, ни у пользователя), пользователь есть и его срок
+/// не истёк. Лимит не проверяется — владелец передаёт осознанно.
+pub fn can_assign(store: &Store, name: &str, uid: i64, now: i64) -> bool {
+    store.client_live(name)
+        && store.client_group(name).is_none()
+        && store.client_owner(name).is_none()
+        && store.user(uid).is_some_and(|u| !user_is_expired(&u, now))
+}
+
 /// Чистое решение «можно ли выпускать» — для тестов и для экрана. Истёкший
 /// срок важнее лимита: свободное место ему уже не поможет.
 pub fn issue_gate(u: &UserRow, limit: i64, used: i64, now: i64) -> IssueGate {
@@ -1137,6 +1147,28 @@ pub async fn join_by_invite(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn assign_guard() {
+        let store = Store::open_in_memory();
+        store.add_user(10, "Ann", None, 1, 5);
+        store.add_user(11, "Old", None, 1, 5);
+        store.set_user_expiry(11, Some(50));
+        store.assign_client_group("free", None, 1);
+        let g = store.create_group("fam", 1).expect("группа");
+        store.assign_client_group("grp", Some(g), 1);
+        store.assign_client_group("taken", None, 1);
+        store.set_client_owner("taken", Some(10), 1);
+        store.assign_client_group("gone", None, 1);
+        store.mark_client_removed("gone", 2);
+        assert!(can_assign(&store, "free", 10, 100));
+        assert!(!can_assign(&store, "grp", 10, 100), "в группе");
+        assert!(!can_assign(&store, "taken", 10, 100), "уже чей-то");
+        assert!(!can_assign(&store, "gone", 10, 100), "удалён");
+        assert!(!can_assign(&store, "free", 11, 100), "срок истёк");
+        assert!(!can_assign(&store, "free", 99, 100), "нет пользователя");
+        assert!(!can_assign(&store, "nope", 10, 100), "нет клиента");
+    }
+
     use super::*;
     use std::sync::Arc;
 

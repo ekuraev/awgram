@@ -3570,6 +3570,71 @@ pub fn owner_user_joined(lang: Lang, label: &str) -> String {
         Lang::En => format!("ℹ️ User <b>{n}</b> joined via invite link."),
     }
 }
+// --- передача существующего конфига пользователю ---
+pub fn btn_assign(lang: Lang) -> String {
+    pick(lang, "👤 Передать пользователю", "👤 Hand to a user")
+}
+pub fn btn_unassign(lang: Lang) -> String {
+    pick(lang, "↩️ Забрать у пользователя", "↩️ Take back from user")
+}
+/// Строка карточки конфига, который принадлежит пользователю.
+pub fn card_user_line(lang: Lang, label: &str) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!("\nПользователь: <b>{n}</b>"),
+        Lang::En => format!("\nUser: <b>{n}</b>"),
+    }
+}
+pub fn assign_pick_title(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("👤 Кому передать <b>{n}</b>?"),
+        Lang::En => format!("👤 Who should get <b>{n}</b>?"),
+    }
+}
+pub fn assign_no_users(lang: Lang) -> String {
+    pick(
+        lang,
+        "Сначала добавьте пользователя в разделе «Пользователи» (или его срок уже истёк).",
+        "Add a user in the “Users” section first (or their access has expired).",
+    )
+}
+pub fn assign_refused(lang: Lang) -> String {
+    pick(
+        lang,
+        "Передать не получилось: конфиг уже занят, удалён или у пользователя истёк срок.",
+        "Could not hand it over: the config is taken or gone, or the user's access has expired.",
+    )
+}
+pub fn assigned_ok(lang: Lang, name: &str, label: &str) -> String {
+    let (n, l) = (html_escape(name), html_escape(label));
+    match lang {
+        Lang::Ru => format!("✅ Конфиг <b>{n}</b> передан пользователю <b>{l}</b>."),
+        Lang::En => format!("✅ Config <b>{n}</b> handed to <b>{l}</b>."),
+    }
+}
+pub fn unassigned_ok(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("↩️ Конфиг <b>{n}</b> снова ваш."),
+        Lang::En => format!("↩️ Config <b>{n}</b> is yours again."),
+    }
+}
+/// Сообщение пользователю: ему передали конфиг.
+pub fn user_got_config(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("🎁 Вам передан конфиг <b>{n}</b>. Он в разделе «Мои конфиги»."),
+        Lang::En => format!("🎁 You were given the config <b>{n}</b>. Find it under “My configs”."),
+    }
+}
+pub fn regen_all_users_note(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ У пользователей тоже сменятся ключи, им придётся перевыпустить конфиги самим.",
+        "⚠️ Users' keys will change too; they will have to reissue their configs themselves.",
+    )
+}
 pub fn btn_user_open_card(lang: Lang) -> String {
     pick(lang, "👤 Открыть карточку", "👤 Open card")
 }

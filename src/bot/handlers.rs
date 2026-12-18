@@ -686,6 +686,17 @@ fn session_expired_text(lang: Lang) -> &'static str {
     }
 }
 
+/// Чей конфиг — для кнопок и текста карточки.
+fn card_ownership(store: &Store, name: &str) -> menu::CardOwnership {
+    if store.client_owner(name).is_some() {
+        menu::CardOwnership::User
+    } else if store.client_group(name).is_some() {
+        menu::CardOwnership::InGroup
+    } else {
+        menu::CardOwnership::Free
+    }
+}
+
 fn unknown_action_text(lang: Lang) -> &'static str {
     match lang {
         Lang::Ru => "Неизвестное действие.",
@@ -821,7 +832,13 @@ async fn apply_client_expiry(
     let pid = progress(bot, chat, msg_id, i18n::expiry_updating(lang)).await;
     let res = vpn.expiry(name, op).await;
     let caps = vpn.caps().await;
-    let card = menu::client_card(lang, name, role.is_owner(), &caps);
+    let card = menu::client_card(
+        lang,
+        name,
+        role.is_owner(),
+        card_ownership(settings, name),
+        &caps,
+    );
     let (out, warn) = match res {
         Ok(out) => (Some(out), None),
         Err(Error::Refused(Refusal::CronMissing)) => (
@@ -2031,7 +2048,13 @@ async fn message_handler(
                                 msg.chat.id,
                                 pid,
                                 i18n::modify_done(lang, param, &out.value),
-                                menu::client_card(lang, &name, role.is_owner(), &caps),
+                                menu::client_card(
+                                    lang,
+                                    &name,
+                                    role.is_owner(),
+                                    card_ownership(&settings, &name),
+                                    &caps,
+                                ),
                             )
                             .await;
                         }
@@ -2042,7 +2065,13 @@ async fn message_handler(
                                 msg.chat.id,
                                 pid,
                                 i18n::error_text(lang, &e),
-                                menu::client_card(lang, &name, role.is_owner(), &caps),
+                                menu::client_card(
+                                    lang,
+                                    &name,
+                                    role.is_owner(),
+                                    card_ownership(&settings, &name),
+                                    &caps,
+                                ),
                             )
                             .await;
                         }
@@ -2156,7 +2185,13 @@ async fn message_handler(
                         msg.chat.id,
                         pid,
                         text,
-                        menu::client_card(lang, &new, role.is_owner(), &caps),
+                        menu::client_card(
+                            lang,
+                            &new,
+                            role.is_owner(),
+                            card_ownership(&settings, &new),
+                            &caps,
+                        ),
                     )
                     .await;
                 }
@@ -2167,7 +2202,13 @@ async fn message_handler(
                         msg.chat.id,
                         pid,
                         i18n::error_text(lang, &e),
-                        menu::client_card(lang, &old, role.is_owner(), &caps),
+                        menu::client_card(
+                            lang,
+                            &old,
+                            role.is_owner(),
+                            card_ownership(&settings, &old),
+                            &caps,
+                        ),
                     )
                     .await;
                 }
@@ -3000,6 +3041,12 @@ async fn finish_add(
                     crate::store::QuotaAssign::Assigned
                 }
             };
+            // Новый клиент под ранее пользовательским именем не наследует
+            // хозяина «воскресшей» строки (как и группу выше). При recreate
+            // владелец сохраняется.
+            if !recreate {
+                settings.set_client_owner(name, None, now_epoch());
+            }
             if add_needs_quota_rollback(recreate, &outcome) {
                 // Компенсация: клиент создан, но в группу не влез — удаляем
                 // его и показываем «квота исчерпана». Артефакты не выдаём:
@@ -3243,7 +3290,13 @@ async fn apply_routes(
                 return Ok(());
             }
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(settings, &name),
+                &caps,
+            );
             let Some(value) = value else {
                 // Пропуск шага существует только при создании — у существующего
                 // клиента нечего «оставить как на сервере». Сюда попадает лишь
@@ -3413,6 +3466,8 @@ async fn finish_bulk(
                 // owner-only и без группы, поэтому явно отвязываем строку,
                 // а не оставляем «воскресшую» привязку от прежнего клиента.
                 settings.assign_client_group(&r.name, None, now_epoch());
+                // То же для владельца-пользователя «воскресшей» строки.
+                settings.set_client_owner(&r.name, None, now_epoch());
             }
             // 5. Альбом .conf — одним sendMediaGroup (только если включён и есть
             // что отправлять; пустой альбом Telegram отклонит).
@@ -3592,6 +3647,7 @@ async fn render_clients_list(
                     filter,
                     is_owner,
                     scope_label.as_deref(),
+                    &settings.user_owned_names(),
                 ),
             )
             .await;
@@ -3842,16 +3898,28 @@ async fn callback_handler(
                         .and_then(|gid| settings.group(gid))
                         .map(|g| i18n::group_label_line(lang, &g.name))
                         .unwrap_or_default();
+                    let user_line = settings
+                        .client_owner(&name)
+                        .and_then(|id| settings.user(id))
+                        .map(|u| i18n::card_user_line(lang, &i18n::user_label(&u)))
+                        .unwrap_or_default();
                     edit_or_send(
                         &bot,
                         chat,
                         msg_id,
                         format!(
-                            "{}{}",
+                            "{}{}{}",
                             format_client_card(lang, c, now, expiry, &traffic),
-                            group_line
+                            group_line,
+                            user_line
                         ),
-                        menu::client_card(lang, &name, role.is_owner(), &caps),
+                        menu::client_card(
+                            lang,
+                            &name,
+                            role.is_owner(),
+                            card_ownership(&settings, &name),
+                            &caps,
+                        ),
                     )
                     .await;
                 }
@@ -3893,7 +3961,13 @@ async fn callback_handler(
             // 📄 Конфиг — только .conf, без QR/ссылки (фильтр выдачи не применяется:
             // это ручная повторная выдача конкретного артефакта).
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(&settings, &name),
+                &caps,
+            );
             match vpn.existing_files(&name) {
                 Ok(res) => {
                     if let Err(e) = bot
@@ -3912,7 +3986,13 @@ async fn callback_handler(
         Action::SendQr(name) => {
             // 🖼 QR — опционален (qrencode может отсутствовать на сервере).
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(&settings, &name),
+                &caps,
+            );
             match vpn.existing_files(&name) {
                 Ok(res) if std::path::Path::new(&res.qr_path).exists() => {
                     if let Err(e) = bot.send_photo(chat, InputFile::file(&res.qr_path)).await {
@@ -3931,7 +4011,13 @@ async fn callback_handler(
         Action::SendLink(name) => {
             // 🔗 Ссылка vpn:// — опциональна (qrencode генерирует её заодно с QR).
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(&settings, &name),
+                &caps,
+            );
             match vpn.existing_files(&name) {
                 Ok(res) if !res.uri.is_empty() => {
                     // Ссылку кладём в само сообщение-карточку: её копируют
@@ -3950,7 +4036,13 @@ async fn callback_handler(
             // 📦 Всё — безусловная выдача conf+QR+ссылка (фильтр настроек игнорируется:
             // пользователь явно запросил всё через карточку клиента).
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(&settings, &name),
+                &caps,
+            );
             match vpn.existing_files(&name) {
                 Ok(res) => {
                     if let Err(e) = render::send_client_files(&bot, chat, lang, &res).await {
@@ -3974,6 +4066,8 @@ async fn callback_handler(
         }
         Action::ConfirmDelete(name) => match vpn.remove(&name).await {
             Ok(()) => {
+                // Место пользователя освобождается сразу, не ждём сборщика.
+                settings.mark_client_removed(&name, now_epoch());
                 settings.log_event(
                     now_epoch(),
                     EventKind::ClientRemove,
@@ -4053,14 +4147,11 @@ async fn callback_handler(
             }
         }
         Action::RegenAll => {
-            edit_or_send(
-                &bot,
-                chat,
-                msg_id,
-                i18n::confirm_regen_all(lang),
-                menu::confirm_regen_all(lang),
-            )
-            .await;
+            let mut text = i18n::confirm_regen_all(lang);
+            if settings.has_user_clients() {
+                text = format!("{text}\n\n{}", i18n::regen_all_users_note(lang));
+            }
+            edit_or_send(&bot, chat, msg_id, text, menu::confirm_regen_all(lang)).await;
         }
         Action::RegenAllRun(reset_routes) => {
             let pid = progress(&bot, chat, msg_id, i18n::regen_all_running(lang)).await;
@@ -5525,7 +5616,19 @@ async fn callback_handler(
             // group_id (FK не включены), а client_moved соврал бы, что
             // клиент отвязан от группы.
             let caps = vpn.caps().await;
-            let card = menu::client_card(lang, &name, role.is_owner(), &caps);
+            let card = menu::client_card(
+                lang,
+                &name,
+                role.is_owner(),
+                card_ownership(&settings, &name),
+                &caps,
+            );
+            // Конфиг пользователя в группу не уходит (кнопки нет — это
+            // защита от поддельного callback).
+            if settings.client_owner(&name).is_some() {
+                edit_or_send(&bot, chat, msg_id, i18n::assign_refused(lang), card).await;
+                return Ok(());
+            }
             let gname = if let Some(id) = target {
                 let Some(g) = settings.group(id) else {
                     edit_or_send(&bot, chat, msg_id, i18n::not_found(lang), card).await;
@@ -5905,8 +6008,97 @@ async fn callback_handler(
             dialogue.update(State::Idle).await?;
             users::resume_expiry(&bot, chat, msg_id, lang, &settings).await;
         }
-        // Передача конфига — задача 9.
-        Action::AssignAsk(_) | Action::AssignTo(_, _) | Action::Unassign(_) | Action::Unknown => {
+        Action::AssignAsk(name) => {
+            let now = now_epoch();
+            let users: Vec<_> = settings
+                .list_users()
+                .into_iter()
+                .filter(|u| !users::user_is_expired(u, now))
+                .collect();
+            let (text, kb) = if users.is_empty() {
+                (
+                    i18n::assign_no_users(lang),
+                    menu::client_card(
+                        lang,
+                        &name,
+                        true,
+                        card_ownership(&settings, &name),
+                        &vpn.caps().await,
+                    ),
+                )
+            } else {
+                (
+                    i18n::assign_pick_title(lang, &name),
+                    menu::assign_pick_menu(lang, &name, &users),
+                )
+            };
+            edit_or_send(&bot, chat, msg_id, text, kb).await;
+        }
+        Action::AssignTo(id, name) => {
+            // Перепроверка и запись — под замком реестра: им же пользуются
+            // выпуск конфигов и сборщик сроков. Telegram — уже после.
+            let ok = {
+                let _roster = vpn.roster_lock().lock().await;
+                users::can_assign(&settings, &name, id, now_epoch())
+                    && settings.set_client_owner(&name, Some(id), now_epoch())
+            };
+            let caps = vpn.caps().await;
+            let card =
+                menu::client_card(lang, &name, true, card_ownership(&settings, &name), &caps);
+            if !ok {
+                edit_or_send(&bot, chat, msg_id, i18n::assign_refused(lang), card).await;
+                return Ok(());
+            }
+            settings.log_event(
+                now_epoch(),
+                EventKind::UserAssign,
+                Some(&name),
+                Some(uid),
+                Some(&format!("user={id}")),
+            );
+            let label = settings
+                .user(id)
+                .map(|u| i18n::user_label(&u))
+                .unwrap_or_else(|| format!("ID {id}"));
+            // Ошибка отправки (пользователь не открывал бота) не важна.
+            let _ = bot
+                .send_message(ChatId(id), i18n::user_got_config(settings.lang(id), &name))
+                .parse_mode(ParseMode::Html)
+                .await;
+            let card =
+                menu::client_card(lang, &name, true, card_ownership(&settings, &name), &caps);
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::assigned_ok(lang, &name, &label),
+                card,
+            )
+            .await;
+        }
+        Action::Unassign(name) => {
+            let ok = {
+                let _roster = vpn.roster_lock().lock().await;
+                settings.client_owner(&name).is_some()
+                    && settings.set_client_owner(&name, None, now_epoch())
+            };
+            let caps = vpn.caps().await;
+            let card =
+                menu::client_card(lang, &name, true, card_ownership(&settings, &name), &caps);
+            if ok {
+                settings.log_event(
+                    now_epoch(),
+                    EventKind::UserUnassign,
+                    Some(&name),
+                    Some(uid),
+                    None,
+                );
+                edit_or_send(&bot, chat, msg_id, i18n::unassigned_ok(lang, &name), card).await;
+            } else {
+                edit_or_send(&bot, chat, msg_id, i18n::assign_refused(lang), card).await;
+            }
+        }
+        Action::Unknown => {
             edit_or_send(
                 &bot,
                 chat,
@@ -6638,6 +6830,7 @@ mod tests {
                 Lang::Ru,
                 "alice",
                 true,
+                menu::CardOwnership::Free,
                 &crate::vpn::InstallerCaps {
                     rename: true,
                     expiry: true,
@@ -6658,6 +6851,7 @@ mod tests {
                 crate::vpn::model::ClientFilter::All,
                 true,
                 Some("family"),
+                &Default::default(),
             ),
             menu::language_select(),
             menu::settings_menu(Lang::Ru, false, false, false, false, false, 2),

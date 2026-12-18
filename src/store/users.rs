@@ -394,6 +394,21 @@ impl Store {
         }
     }
 
+    /// Имена всех живых клиентов, принадлежащих пользователям (для метки 👤).
+    pub fn user_owned_names(&self) -> std::collections::HashSet<String> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name FROM clients WHERE owner_user_id IS NOT NULL AND removed_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "не удалось прочитать конфиги пользователей");
+            Default::default()
+        })
+    }
+
     pub fn has_user_clients(&self) -> bool {
         self.with_conn(|c| {
             c.query_row(
@@ -492,6 +507,24 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recreated_name_is_ownerless() {
+        let s = Store::open_in_memory();
+        s.set_client_owner("k7q-phone", Some(10), 1);
+        s.mark_client_removed("k7q-phone", 2);
+        // как finish_add без recreate: группа и владелец сбрасываются явно
+        s.assign_client_group("k7q-phone", None, 3);
+        assert_eq!(
+            s.client_owner("k7q-phone"),
+            Some(10),
+            "строка помнит хозяина"
+        );
+        assert!(s.set_client_owner("k7q-phone", None, 3));
+        assert_eq!(s.client_owner("k7q-phone"), None);
+        assert!(s.client_live("k7q-phone"));
+        assert!(!s.has_user_clients());
+    }
+
     use super::*;
     use crate::store::INVITE_TTL_SECS;
 
