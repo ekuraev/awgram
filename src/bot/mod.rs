@@ -159,6 +159,25 @@ pub enum State {
     AwaitingExitIp {
         prompt: MessageId,
     },
+    // --- самообслуживание и пользователи ---
+    /// Подпись нового конфига пользователя.
+    AwaitingMyLabel {
+        prompt: MessageId,
+    },
+    AwaitingUserLimit {
+        uid: i64,
+        prompt: MessageId,
+    },
+    AwaitingUserExpiry {
+        uid: i64,
+        prompt: MessageId,
+    },
+    AwaitingUserDefaultLimit {
+        prompt: MessageId,
+    },
+    AwaitingUserPick {
+        prompt: MessageId,
+    },
 }
 
 #[cfg(test)]
@@ -214,6 +233,16 @@ mod tests {
         let _ = State::AwaitingExitIp {
             prompt: MessageId(1),
         };
+    }
+
+    #[test]
+    fn user_states_exist() {
+        let p = MessageId(1);
+        let _ = State::AwaitingMyLabel { prompt: p };
+        let _ = State::AwaitingUserLimit { uid: 1, prompt: p };
+        let _ = State::AwaitingUserExpiry { uid: 1, prompt: p };
+        let _ = State::AwaitingUserDefaultLimit { prompt: p };
+        let _ = State::AwaitingUserPick { prompt: p };
     }
 
     #[test]

@@ -137,6 +137,39 @@ pub enum Action {
     NetExitOffAsk,
     /// `None` — выключить адрес выхода.
     NetExitRun(Option<std::net::Ipv4Addr>),
+    // --- Самообслуживание: свои конфиги пользователя (владение — по client_owner) ---
+    MyConfigs,
+    MyIssue,
+    MyCard(String),
+    MyRegenAsk(String),
+    MyRegenRun(String),
+    MyDeleteAsk(String),
+    MyDeleteRun(String),
+    // --- Пользователи: управление, только владелец ---
+    Users,
+    UsersPage(usize),
+    UserCard(i64),
+    UserConfigs(i64),
+    UserLimitAsk(i64),
+    UserLimitDefault(i64),
+    UserExpiryMenu(i64),
+    /// (id пользователя, дни: 30 | 90 | 365)
+    UserExpiryAdd(i64, u32),
+    UserExpiryCustomAsk(i64),
+    UserExpiryClear(i64),
+    UserDeleteAsk(i64),
+    UserDeleteKeep(i64),
+    UserDeleteAllAsk(i64),
+    UserDeleteAllYes(i64),
+    UserAddPick,
+    UserInvite,
+    UserInviteRevoke,
+    UsersExpiryResume,
+    SetUserLimitAsk,
+    AssignAsk(String),
+    /// (id пользователя, имя конфига)
+    AssignTo(i64, String),
+    Unassign(String),
     Unknown,
 }
 
@@ -183,6 +216,14 @@ fn parse_callback(data: &str) -> Action {
         "net:exit" => Action::NetExitAsk,
         "net:exit:off" => Action::NetExitOffAsk,
         "net:exit:go:off" => Action::NetExitRun(None),
+        "my" => Action::MyConfigs,
+        "my:new" => Action::MyIssue,
+        "users" => Action::Users,
+        "u:add" => Action::UserAddPick,
+        "u:inv" => Action::UserInvite,
+        "u:invrev" => Action::UserInviteRevoke,
+        "u:resume" => Action::UsersExpiryResume,
+        "set:ulimit" => Action::SetUserLimitAsk,
         _ => {
             if let Some(v) = data.strip_prefix("net:port:go:") {
                 // Значение из callback проверяется как ввод: подделанный порт
@@ -480,6 +521,81 @@ fn parse_callback(data: &str) -> Action {
                 Action::ModifyParam(name, param)
             } else if let Some(v) = data.strip_prefix("mod:") {
                 Action::Modify(v.to_string())
+            } else if let Some(v) = data.strip_prefix("my:c:") {
+                Action::MyCard(v.to_string())
+            } else if let Some(v) = data.strip_prefix("my:rg:") {
+                Action::MyRegenRun(v.to_string())
+            } else if let Some(v) = data.strip_prefix("my:r:") {
+                Action::MyRegenAsk(v.to_string())
+            } else if let Some(v) = data.strip_prefix("my:dg:") {
+                Action::MyDeleteRun(v.to_string())
+            } else if let Some(v) = data.strip_prefix("my:d:") {
+                Action::MyDeleteAsk(v.to_string())
+            } else if let Some(v) = data.strip_prefix("ua:") {
+                Action::AssignAsk(v.to_string())
+            } else if let Some(v) = data.strip_prefix("uun:") {
+                Action::Unassign(v.to_string())
+            } else if let Some(v) = data.strip_prefix("users:p:") {
+                v.parse().map(Action::UsersPage).unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:card:") {
+                v.parse().map(Action::UserCard).unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:cfg:") {
+                v.parse()
+                    .map(Action::UserConfigs)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:limdef:") {
+                v.parse()
+                    .map(Action::UserLimitDefault)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:lim:") {
+                v.parse()
+                    .map(Action::UserLimitAsk)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:expc:") {
+                v.parse()
+                    .map(Action::UserExpiryCustomAsk)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:expclr:") {
+                v.parse()
+                    .map(Action::UserExpiryClear)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:exp:") {
+                v.parse()
+                    .map(Action::UserExpiryMenu)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:delkeep:") {
+                v.parse()
+                    .map(Action::UserDeleteKeep)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:delallyes:") {
+                v.parse()
+                    .map(Action::UserDeleteAllYes)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:delall:") {
+                v.parse()
+                    .map(Action::UserDeleteAllAsk)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:del:") {
+                v.parse()
+                    .map(Action::UserDeleteAsk)
+                    .unwrap_or(Action::Unknown)
+            } else if let Some(v) = data.strip_prefix("u:expadd:") {
+                // Дни — только из пресетов экрана; иное не пропускаем дальше.
+                match v.split_once(':') {
+                    Some((d, id)) => match (d.parse::<u32>(), id.parse::<i64>()) {
+                        (Ok(d @ (30 | 90 | 365)), Ok(id)) => Action::UserExpiryAdd(id, d),
+                        _ => Action::Unknown,
+                    },
+                    None => Action::Unknown,
+                }
+            } else if let Some(v) = data.strip_prefix("uat:") {
+                match v.split_once(':') {
+                    Some((id, name)) => id
+                        .parse()
+                        .map(|id| Action::AssignTo(id, name.to_string()))
+                        .unwrap_or(Action::Unknown),
+                    None => Action::Unknown,
+                }
             } else {
                 Action::Unknown
             }
@@ -1007,20 +1123,28 @@ fn may_edit_expiry(role: &Role, settings: &Store, name: &str) -> bool {
 /// wildcard — новый вариант Action не скомпилируется, пока автор явно не
 /// отнесёт его к классу доступа (раньше guard'ы были размазаны по веткам
 /// диспатча, и забытый guard в новом Action ничем не ловился).
-fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
+fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
     use Action::*;
-    // Роль User до задачи 4 закрыта так же, как Denied.
-    if matches!(role, Role::Denied | Role::User) {
+    if *role == Role::Denied {
         return false;
     }
+    // Пользователь (самообслуживание) не входит в «доступно всем ролям»:
+    // ему открыты только Menu/Lang/Unknown и свои конфиги (My*).
+    let is_user = *role == Role::User;
+    // Свой конфиг: живой клиент, владелец которого — этот uid, и строка в users
+    // ещё есть. Чужие, ничьи и удалённые конфиги не проходят.
+    let owns =
+        |name: &str| settings.user(uid).is_some() && settings.client_owner(name) == Some(uid);
     match action {
+        Menu | Lang(_) | Unknown => true,
+        MyConfigs | MyIssue => !role.is_owner() && settings.user(uid).is_some(),
+        MyCard(n) | MyRegenAsk(n) | MyRegenRun(n) | MyDeleteAsk(n) | MyDeleteRun(n) => owns(n),
         // Доступно всем аутентифицированным ролям. Шаги диалога создания
         // (срок, PSK, маршруты) — тоже: вход в диалог гейтится Add, а тот
         // открыт всем; правку маршрутов существующего клиента гейтит Modify
         // (owner-only) и повторная проверка роли в самой ветке.
-        Menu | List | Add | Stats | Page(_) | Expiry(_) | AddPsk(_) | Lang(_)
-        | SetListFilter(_) | RouteToggle(_) | RouteMode | RouteCustom | RouteSkip | RouteApply
-        | Unknown => true,
+        List | Add | Stats | Page(_) | Expiry(_) | AddPsk(_) | SetListFilter(_) | RouteToggle(_)
+        | RouteMode | RouteCustom | RouteSkip | RouteApply => !is_user,
         // Экран/установка текущей группы: только GA, группа — только своя.
         GroupSelectMenu => matches!(role, Role::GroupAdmin(_)),
         GroupSelect(id) => matches!(role, Role::GroupAdmin(groups) if groups.contains(id)),
@@ -1107,7 +1231,30 @@ fn authorize(action: &Action, role: &Role, settings: &Store) -> bool {
         | NetPortRun(_)
         | NetExitAsk
         | NetExitOffAsk
-        | NetExitRun(_) => role.is_owner(),
+        | NetExitRun(_)
+        // Пользователи и назначение конфигов — только владелец.
+        | Users
+        | UsersPage(_)
+        | UserCard(_)
+        | UserConfigs(_)
+        | UserLimitAsk(_)
+        | UserLimitDefault(_)
+        | UserExpiryMenu(_)
+        | UserExpiryAdd(_, _)
+        | UserExpiryCustomAsk(_)
+        | UserExpiryClear(_)
+        | UserDeleteAsk(_)
+        | UserDeleteKeep(_)
+        | UserDeleteAllAsk(_)
+        | UserDeleteAllYes(_)
+        | UserAddPick
+        | UserInvite
+        | UserInviteRevoke
+        | UsersExpiryResume
+        | SetUserLimitAsk
+        | AssignAsk(_)
+        | AssignTo(_, _)
+        | Unassign(_) => role.is_owner(),
     }
 }
 
@@ -1510,7 +1657,7 @@ async fn message_handler(
 
     let uid = user_id_of_msg(&msg).unwrap_or(0);
     let role = resolve_role(uid, &cfg.admin_ids, &settings);
-    if matches!(role, Role::Denied | Role::User) {
+    if role == Role::Denied {
         tracing::warn!(user_id = uid, "отклонён доступ (message)");
         let lang = settings.lang(uid);
         bot.send_message(msg.chat.id, i18n::access_denied(lang))
@@ -1520,7 +1667,36 @@ async fn message_handler(
     let lang = settings.lang(uid);
 
     let state = dialogue.get().await?.unwrap_or_default();
+    // Пользователю доступны только свои диалоги: любой «чужой» state
+    // (остался от прежней роли, например групповой админ → пользователь)
+    // сбрасывается, а не исполняется — тексты владельца/GA ему закрыты.
+    if role == Role::User
+        && !matches!(
+            state,
+            State::Idle
+                | State::AwaitingMyLabel { .. }
+                | State::AwaitingUserLimit { .. }
+                | State::AwaitingUserExpiry { .. }
+                | State::AwaitingUserDefaultLimit { .. }
+                | State::AwaitingUserPick { .. }
+        )
+    {
+        dialogue.update(State::Idle).await?;
+        bot.send_message(msg.chat.id, session_expired_text(lang))
+            .await?;
+        return Ok(());
+    }
     match state {
+        // Диалоги самообслуживания и управления пользователями — задачи 5–9.
+        State::AwaitingMyLabel { .. }
+        | State::AwaitingUserLimit { .. }
+        | State::AwaitingUserExpiry { .. }
+        | State::AwaitingUserDefaultLimit { .. }
+        | State::AwaitingUserPick { .. } => {
+            dialogue.update(State::Idle).await?;
+            bot.send_message(msg.chat.id, session_expired_text(lang))
+                .await?;
+        }
         State::AwaitingName { prompt } => {
             let name = msg.text().unwrap_or_default().to_string();
             let slug = if settings.name_slug() {
@@ -2518,6 +2694,8 @@ async fn message_handler(
                             .await?;
                         }
                     },
+                    // Меню пользователя — задача 5; владельческое ему не показываем.
+                    Role::User => {}
                     _ => {
                         bot.send_message(msg.chat.id, render::pad_width(&i18n::menu_title(lang)))
                             .reply_markup(menu::main_menu(lang, &vpn.caps().await))
@@ -3260,7 +3438,7 @@ async fn callback_handler(
 
     let uid = user_id_of_cb(&q);
     let role = resolve_role(uid, &cfg.admin_ids, &settings);
-    if matches!(role, Role::Denied | Role::User) {
+    if role == Role::Denied {
         tracing::warn!(user_id = uid, "отклонён доступ (callback)");
         return Ok(());
     }
@@ -3270,7 +3448,7 @@ async fn callback_handler(
     let action = parse_callback(&data);
     // Единая авторизация. Отказ — молчаливый выход: callback уже отвечен в
     // начале функции, прежние guard'ы вели себя так же.
-    if !authorize(&action, &role, &settings) {
+    if !authorize(&action, &role, &settings, uid) {
         return Ok(());
     }
     // Контекст фоновой задачи раздела «Сеть»: клоны живут дольше обработчика.
@@ -5310,7 +5488,37 @@ async fn callback_handler(
         Action::NetExitRun(ip) => {
             network::start(net_ctx(), msg_id, &long_op, network::NetOp::ExitIp(ip)).await;
         }
-        Action::Unknown => {
+        // Экраны самообслуживания и управления пользователями — задачи 5–9.
+        Action::MyConfigs
+        | Action::MyIssue
+        | Action::MyCard(_)
+        | Action::MyRegenAsk(_)
+        | Action::MyRegenRun(_)
+        | Action::MyDeleteAsk(_)
+        | Action::MyDeleteRun(_)
+        | Action::Users
+        | Action::UsersPage(_)
+        | Action::UserCard(_)
+        | Action::UserConfigs(_)
+        | Action::UserLimitAsk(_)
+        | Action::UserLimitDefault(_)
+        | Action::UserExpiryMenu(_)
+        | Action::UserExpiryAdd(_, _)
+        | Action::UserExpiryCustomAsk(_)
+        | Action::UserExpiryClear(_)
+        | Action::UserDeleteAsk(_)
+        | Action::UserDeleteKeep(_)
+        | Action::UserDeleteAllAsk(_)
+        | Action::UserDeleteAllYes(_)
+        | Action::UserAddPick
+        | Action::UserInvite
+        | Action::UserInviteRevoke
+        | Action::UsersExpiryResume
+        | Action::SetUserLimitAsk
+        | Action::AssignAsk(_)
+        | Action::AssignTo(_, _)
+        | Action::Unassign(_)
+        | Action::Unknown => {
             edit_or_send(
                 &bot,
                 chat,
@@ -6212,6 +6420,35 @@ mod tests {
             NetBlockRuRun(crate::vpn::BlockRuOp::On),
             NetPortAsk,
             NetPortRun(443),
+            MyConfigs,
+            MyIssue,
+            MyCard("s".into()),
+            MyRegenAsk("s".into()),
+            MyRegenRun("s".into()),
+            MyDeleteAsk("s".into()),
+            MyDeleteRun("s".into()),
+            Users,
+            UsersPage(0),
+            UserCard(0),
+            UserConfigs(0),
+            UserLimitAsk(0),
+            UserLimitDefault(0),
+            UserExpiryMenu(0),
+            UserExpiryAdd(0, 30),
+            UserExpiryCustomAsk(0),
+            UserExpiryClear(0),
+            UserDeleteAsk(0),
+            UserDeleteKeep(0),
+            UserDeleteAllAsk(0),
+            UserDeleteAllYes(0),
+            UserAddPick,
+            UserInvite,
+            UserInviteRevoke,
+            UsersExpiryResume,
+            SetUserLimitAsk,
+            AssignAsk("s".into()),
+            AssignTo(0, "s".into()),
+            Unassign("s".into()),
             NetExitAsk,
             NetExitOffAsk,
             NetExitRun(None),
@@ -6323,6 +6560,23 @@ mod tests {
                 NetExitAsk => {}
                 NetExitOffAsk => {}
                 NetExitRun(_) => {}
+                MyConfigs | MyIssue | UsersExpiryResume | Users | UserAddPick | UserInvite
+                | UserInviteRevoke | SetUserLimitAsk => {}
+                MyCard(_) | MyRegenAsk(_) | MyRegenRun(_) | MyDeleteAsk(_) | MyDeleteRun(_)
+                | AssignAsk(_) | Unassign(_) => {}
+                UsersPage(_)
+                | UserCard(_)
+                | UserConfigs(_)
+                | UserLimitAsk(_)
+                | UserLimitDefault(_)
+                | UserExpiryMenu(_)
+                | UserExpiryCustomAsk(_)
+                | UserExpiryClear(_)
+                | UserDeleteAsk(_)
+                | UserDeleteKeep(_)
+                | UserDeleteAllAsk(_)
+                | UserDeleteAllYes(_) => {}
+                UserExpiryAdd(_, _) | AssignTo(_, _) => {}
                 Unknown => {}
             }
         }
@@ -6506,6 +6760,37 @@ mod tests {
             (Action::NetPortAsk, true, false),
             (Action::NetPortRun(443), true, false),
             (Action::NetExitAsk, true, false),
+            // Пользователи: управление — только владелец; My* — владельцу и GA
+            // без строки в users недоступны.
+            (Action::MyConfigs, false, false),
+            (Action::MyIssue, false, false),
+            (Action::MyCard("mine".into()), false, false),
+            (Action::MyRegenAsk("mine".into()), false, false),
+            (Action::MyRegenRun("mine".into()), false, false),
+            (Action::MyDeleteAsk("mine".into()), false, false),
+            (Action::MyDeleteRun("mine".into()), false, false),
+            (Action::Users, true, false),
+            (Action::UsersPage(0), true, false),
+            (Action::UserCard(7), true, false),
+            (Action::UserConfigs(7), true, false),
+            (Action::UserLimitAsk(7), true, false),
+            (Action::UserLimitDefault(7), true, false),
+            (Action::UserExpiryMenu(7), true, false),
+            (Action::UserExpiryAdd(7, 30), true, false),
+            (Action::UserExpiryCustomAsk(7), true, false),
+            (Action::UserExpiryClear(7), true, false),
+            (Action::UserDeleteAsk(7), true, false),
+            (Action::UserDeleteKeep(7), true, false),
+            (Action::UserDeleteAllAsk(7), true, false),
+            (Action::UserDeleteAllYes(7), true, false),
+            (Action::UserAddPick, true, false),
+            (Action::UserInvite, true, false),
+            (Action::UserInviteRevoke, true, false),
+            (Action::UsersExpiryResume, true, false),
+            (Action::SetUserLimitAsk, true, false),
+            (Action::AssignAsk("mine".into()), true, false),
+            (Action::AssignTo(7, "mine".into()), true, false),
+            (Action::Unassign("mine".into()), true, false),
             (Action::NetExitOffAsk, true, false),
             (Action::NetExitRun(None), true, false),
             (
@@ -6532,15 +6817,270 @@ mod tests {
 
         for (action, owner_ok, ga_ok) in &table {
             assert_eq!(
-                authorize(action, &owner, &store),
+                authorize(action, &owner, &store, 1),
                 *owner_ok,
                 "owner: {action:?}"
             );
-            assert_eq!(authorize(action, &ga, &store), *ga_ok, "ga: {action:?}");
+            assert_eq!(authorize(action, &ga, &store, 42), *ga_ok, "ga: {action:?}");
             // Denied не проходит НИЧЕГО — защита в глубину (обычно отсекается
             // раньше, на входе в handle_callback).
-            assert!(!authorize(action, &denied, &store), "denied: {action:?}");
+            assert!(
+                !authorize(action, &denied, &store, 999),
+                "denied: {action:?}"
+            );
+            // Пользователь без доступа к My*: общая таблица ничего не даёт
+            // сверх Menu/Lang/Unknown (My* — в отдельном тесте по владению).
+            let user_ok = matches!(action, Action::Menu | Action::Lang(_) | Action::Unknown);
+            assert_eq!(
+                authorize(action, &Role::User, &store, 999),
+                user_ok,
+                "user: {action:?}"
+            );
         }
+    }
+
+    #[test]
+    fn parse_user_callbacks() {
+        assert_eq!(
+            parse_callback("my:rg:k7q-phone"),
+            Action::MyRegenRun("k7q-phone".into())
+        );
+        assert_eq!(
+            parse_callback("my:r:k7q-phone"),
+            Action::MyRegenAsk("k7q-phone".into())
+        );
+        assert_eq!(
+            parse_callback("my:dg:k7q-phone"),
+            Action::MyDeleteRun("k7q-phone".into())
+        );
+        assert_eq!(
+            parse_callback("my:d:k7q-phone"),
+            Action::MyDeleteAsk("k7q-phone".into())
+        );
+        assert_eq!(parse_callback("my"), Action::MyConfigs);
+        assert_eq!(parse_callback("my:new"), Action::MyIssue);
+        assert_eq!(parse_callback("users:p:2"), Action::UsersPage(2));
+        assert_eq!(parse_callback("users:p:x"), Action::Unknown);
+        assert_eq!(
+            parse_callback("u:expadd:30:123"),
+            Action::UserExpiryAdd(123, 30)
+        );
+        assert_eq!(parse_callback("u:expadd:7:123"), Action::Unknown);
+        assert_eq!(parse_callback("u:expadd:30:x"), Action::Unknown);
+        assert_eq!(
+            parse_callback("uat:123:alice"),
+            Action::AssignTo(123, "alice".into())
+        );
+        assert_eq!(parse_callback("uat:x:alice"), Action::Unknown);
+        assert_eq!(
+            parse_callback("ua:alice"),
+            Action::AssignAsk("alice".into())
+        );
+        assert_eq!(
+            parse_callback("uun:alice"),
+            Action::Unassign("alice".into())
+        );
+        assert_eq!(parse_callback("u:limdef:5"), Action::UserLimitDefault(5));
+        assert_eq!(parse_callback("u:lim:5"), Action::UserLimitAsk(5));
+        assert_eq!(parse_callback("u:exp:5"), Action::UserExpiryMenu(5));
+        assert_eq!(parse_callback("u:expc:5"), Action::UserExpiryCustomAsk(5));
+        assert_eq!(parse_callback("u:expclr:5"), Action::UserExpiryClear(5));
+        assert_eq!(parse_callback("u:del:5"), Action::UserDeleteAsk(5));
+        assert_eq!(parse_callback("u:delkeep:5"), Action::UserDeleteKeep(5));
+        assert_eq!(parse_callback("u:delall:5"), Action::UserDeleteAllAsk(5));
+        assert_eq!(parse_callback("u:delallyes:5"), Action::UserDeleteAllYes(5));
+        assert_eq!(parse_callback("u:card:5"), Action::UserCard(5));
+        assert_eq!(parse_callback("u:cfg:5"), Action::UserConfigs(5));
+        assert_eq!(parse_callback("u:card:x"), Action::Unknown);
+        assert_eq!(parse_callback("users"), Action::Users);
+        assert_eq!(parse_callback("u:add"), Action::UserAddPick);
+        assert_eq!(parse_callback("u:inv"), Action::UserInvite);
+        assert_eq!(parse_callback("u:invrev"), Action::UserInviteRevoke);
+        assert_eq!(parse_callback("u:resume"), Action::UsersExpiryResume);
+        assert_eq!(parse_callback("set:ulimit"), Action::SetUserLimitAsk);
+    }
+
+    /// store: пользователь 42 владеет "k7q-phone"; "alice" ничья; "bob" у 43.
+    fn users_store() -> Store {
+        let store = Store::open_in_memory();
+        store.add_user(42, "Ann", None, 1, 10);
+        store.add_user(43, "Ben", None, 1, 10);
+        store.set_client_owner("k7q-phone", Some(42), 10);
+        store.set_client_owner("bob", Some(43), 10);
+        store.set_client_owner("alice", None, 10);
+        store
+    }
+
+    #[test]
+    fn user_role_reaches_only_own_configs() {
+        use crate::store::ListScope;
+        let store = users_store();
+        let role = Role::User;
+        let ok = |a: Action| authorize(&a, &role, &store, 42);
+        let own = "k7q-phone";
+        for a in [
+            Action::Menu,
+            Action::MyConfigs,
+            Action::MyIssue,
+            Action::MyCard(own.into()),
+            Action::MyRegenAsk(own.into()),
+            Action::MyRegenRun(own.into()),
+            Action::MyDeleteAsk(own.into()),
+            Action::MyDeleteRun(own.into()),
+        ] {
+            assert!(ok(a), "своё должно проходить");
+        }
+        for n in ["alice", "bob", "ghost"] {
+            for a in [
+                Action::MyCard(n.into()),
+                Action::MyRegenAsk(n.into()),
+                Action::MyRegenRun(n.into()),
+                Action::MyDeleteAsk(n.into()),
+                Action::MyDeleteRun(n.into()),
+            ] {
+                assert!(!ok(a), "чужое/ничьё не проходит: {n}");
+            }
+        }
+        let denied = [
+            Action::List,
+            Action::Add,
+            Action::Stats,
+            Action::Page(0),
+            Action::Expiry("none".into()),
+            Action::AddPsk(true),
+            Action::SetListFilter(crate::vpn::model::ClientFilter::All),
+            Action::RouteMode,
+            Action::RouteApply,
+            Action::ShowClient(own.into()),
+            Action::ClientHistory(own.into()),
+            Action::SendConf(own.into()),
+            Action::SendQr(own.into()),
+            Action::SendLink(own.into()),
+            Action::SendAll(own.into()),
+            Action::AskDelete(own.into()),
+            Action::Regen(own.into()),
+            Action::Recreate(own.into()),
+            Action::ConfirmDelete(own.into()),
+            Action::RenameAsk(own.into()),
+            Action::ExpiryEdit(own.into()),
+            Action::ExpiryClear(own.into()),
+            Action::Modify(own.into()),
+            Action::MoveClientAsk(own.into()),
+            Action::Settings,
+            Action::Users,
+            Action::UserCard(42),
+            Action::UserLimitAsk(42),
+            Action::UserDeleteAllYes(42),
+            Action::AssignTo(42, "alice".into()),
+            Action::AssignAsk("alice".into()),
+            Action::Unassign(own.into()),
+            Action::Groups,
+            Action::GroupSelectMenu,
+            Action::Backup,
+            Action::Network,
+            Action::RegenAll,
+            Action::GroupScopeSet(ListScope::All),
+        ];
+        for a in denied {
+            assert!(!ok(a), "пользователю закрыто");
+        }
+        assert!(ok(Action::Lang("ru".into())));
+        assert!(ok(Action::Unknown));
+    }
+
+    #[test]
+    fn owner_only_user_admin_actions() {
+        let store = users_store();
+        let actions = || {
+            vec![
+                Action::Users,
+                Action::UsersPage(1),
+                Action::UserCard(42),
+                Action::UserConfigs(42),
+                Action::UserLimitAsk(42),
+                Action::UserLimitDefault(42),
+                Action::UserExpiryMenu(42),
+                Action::UserExpiryAdd(42, 30),
+                Action::UserExpiryCustomAsk(42),
+                Action::UserExpiryClear(42),
+                Action::UserDeleteAsk(42),
+                Action::UserDeleteKeep(42),
+                Action::UserDeleteAllAsk(42),
+                Action::UserDeleteAllYes(42),
+                Action::UserAddPick,
+                Action::UserInvite,
+                Action::UserInviteRevoke,
+                Action::UsersExpiryResume,
+                Action::SetUserLimitAsk,
+                Action::AssignAsk("alice".into()),
+                Action::AssignTo(42, "alice".into()),
+                Action::Unassign("k7q-phone".into()),
+            ]
+        };
+        for a in actions() {
+            assert!(authorize(&a, &Role::Owner, &store, 1), "owner: {a:?}");
+            assert!(
+                !authorize(&a, &Role::GroupAdmin(vec![1]), &store, 5),
+                "ga: {a:?}"
+            );
+            assert!(!authorize(&a, &Role::User, &store, 42), "user: {a:?}");
+            assert!(!authorize(&a, &Role::Denied, &store, 9), "denied: {a:?}");
+        }
+    }
+
+    #[test]
+    fn group_admin_with_user_row_gets_my_actions() {
+        let store = users_store();
+        let ga = Role::GroupAdmin(vec![1]);
+        // Без строки в users — My* закрыты.
+        assert!(!authorize(&Action::MyConfigs, &ga, &store, 77));
+        assert!(!authorize(
+            &Action::MyCard("k7q-phone".into()),
+            &ga,
+            &store,
+            77
+        ));
+        // Со строкой — открыты (42 — пользователь и по совместительству GA).
+        assert!(authorize(&Action::MyConfigs, &ga, &store, 42));
+        assert!(authorize(&Action::MyIssue, &ga, &store, 42));
+        assert!(authorize(
+            &Action::MyRegenRun("k7q-phone".into()),
+            &ga,
+            &store,
+            42
+        ));
+        assert!(!authorize(
+            &Action::MyRegenRun("bob".into()),
+            &ga,
+            &store,
+            42
+        ));
+        // Владельцу строки в users не бывает: My* закрыты.
+        assert!(!authorize(&Action::MyConfigs, &Role::Owner, &store, 1));
+    }
+
+    #[test]
+    fn removed_config_is_not_owned() {
+        let store = users_store();
+        assert!(authorize(
+            &Action::MyRegenRun("k7q-phone".into()),
+            &Role::User,
+            &store,
+            42
+        ));
+        store.mark_client_removed("k7q-phone", 20);
+        assert!(!authorize(
+            &Action::MyRegenRun("k7q-phone".into()),
+            &Role::User,
+            &store,
+            42
+        ));
+        assert!(!authorize(
+            &Action::MyCard("k7q-phone".into()),
+            &Role::User,
+            &store,
+            42
+        ));
     }
 
     #[test]
