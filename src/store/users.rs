@@ -272,17 +272,25 @@ impl Store {
     // ---- владение конфигами ----
 
     /// Привязка клиента к пользователю (None — отвязка). Строки clients может
-    /// ещё не быть — upsert, как assign_client_group; «оживляет» удалённого.
-    pub fn set_client_owner(&self, name: &str, owner: Option<i64>, now: i64) {
-        if let Err(e) = self.with_conn(|c| {
+    /// ещё не быть — upsert, как assign_client_group; «оживляет» удалённого,
+    /// и тогда это новый клиент с тем же именем: first_seen = now. false —
+    /// ошибка БД (залогирована).
+    pub fn set_client_owner(&self, name: &str, owner: Option<i64>, now: i64) -> bool {
+        match self.with_conn(|c| {
             c.execute(
                 "INSERT INTO clients(name, ip, first_seen, last_seen, owner_user_id)
                  VALUES(?1, '', ?2, ?2, ?3)
-                 ON CONFLICT(name) DO UPDATE SET owner_user_id=?3, removed_at=NULL",
+                 ON CONFLICT(name) DO UPDATE SET owner_user_id=?3,
+                     first_seen=CASE WHEN removed_at IS NULL THEN first_seen ELSE ?2 END,
+                     removed_at=NULL",
                 rusqlite::params![name, now, owner],
             )
         }) {
-            tracing::error!(error = %e, client = name, "не удалось привязать клиента к пользователю");
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(error = %e, client = name, "не удалось привязать клиента к пользователю");
+                false
+            }
         }
     }
 
@@ -525,6 +533,22 @@ mod tests {
         assert_eq!(s.client_owner("a"), Some(10));
         s.set_client_owner("a", None, 300);
         assert_eq!(s.client_owner("a"), None);
+    }
+
+    #[test]
+    fn set_client_owner_revival_resets_first_seen() {
+        let s = Store::open_in_memory();
+        assert!(s.set_client_owner("a", Some(10), 100));
+        // живая строка: дата появления не меняется
+        assert!(s.set_client_owner("a", Some(11), 150));
+        assert_eq!(s.client_first_seen("a"), Some(100));
+        // удалённая и оживлённая — новый конфиг с тем же именем
+        s.mark_client_removed("a", 200);
+        assert!(s.set_client_owner("a", Some(10), 300));
+        assert_eq!(s.client_first_seen("a"), Some(300));
+        s.with_conn(|c| c.execute_batch("DROP TABLE clients"))
+            .unwrap();
+        assert!(!s.set_client_owner("b", Some(10), 400));
     }
 
     #[test]

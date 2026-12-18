@@ -70,7 +70,16 @@ pub(super) async fn issue_locked(
     }
     match vpn.add_client(name, None, store.psk_default(), None).await {
         Ok(out) => {
-            store.set_client_owner(name, Some(uid), now_epoch());
+            if !store.set_client_owner(name, Some(uid), now_epoch()) {
+                // Без записи владения конфиг не занял бы место в лимите и не
+                // был бы виден пользователю — откатываем создание.
+                if let Err(e) = vpn.remove(name).await {
+                    tracing::error!(error = %e, client = name, "не удалось откатить конфиг без владельца");
+                }
+                return Err(IssueError::Script(Error::Io(std::io::Error::other(
+                    "не удалось записать владельца конфига",
+                ))));
+            }
             store.log_event(
                 now_epoch(),
                 EventKind::ClientAdd,
@@ -119,7 +128,12 @@ pub(super) async fn delete_locked(
     if store.client_owner(name) != Some(uid) {
         return Err(IssueError::Script(Error::ClientNotFound(name.to_string())));
     }
-    vpn.remove(name).await.map_err(IssueError::Script)?;
+    match vpn.remove(name).await {
+        // Уже нет на сервере — для пользователя это то же удаление: место
+        // освобождается сразу, не дожидаясь сборщика.
+        Ok(()) | Err(Error::ClientNotFound(_)) => {}
+        Err(e) => return Err(IssueError::Script(e)),
+    }
     store.mark_client_removed(name, now_epoch());
     store.log_event(
         now_epoch(),
@@ -460,8 +474,9 @@ mod tests {
         assert!(!user_is_expired(&user(None), now));
     }
 
-    /// Скрипт-заглушка: `add` создаёт файлы и отвечает успехом через 0.2 с,
-    /// `remove` — успехом.
+    /// Скрипт-заглушка: `add` создаёт файлы и отвечает успехом через 0.2 с;
+    /// `remove` и `regen` оставляют файл-метку `removed-<имя>`/`regen-<имя>`
+    /// и отвечают успехом (`remove` имени `*-gone` — `not_found`).
     fn vpn_stub() -> (tempfile::TempDir, Vpn) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -476,7 +491,15 @@ case "$1" in
     echo '{{"command":"add","ok":true,"added":1,"failed":0,"applied":true,"results":[{{"name":"'"$2"'","status":"created","conf":"{d}/'"$2"'.conf","qr":null,"vpnuri":null}}]}}'
     ;;
   remove)
+    : > "{d}/removed-$2"
+    case "$2" in
+      *-gone) echo '{{"command":"remove","ok":false,"results":[{{"name":"'"$2"'","status":"not_found"}}]}}'; exit 1 ;;
+    esac
     echo '{{"command":"remove","ok":true,"results":[{{"name":"'"$2"'","status":"removed"}}]}}'
+    ;;
+  regen)
+    : > "{d}/regen-$2"
+    echo '{{"command":"regen","ok":true,"regenerated":1,"failed":0,"results":[{{"name":"'"$2"'","status":"regenerated","conf":"{d}/'"$2"'.conf","qr":null,"vpnuri":null}}]}}'
     ;;
 esac
 "#
@@ -595,5 +618,97 @@ esac
         assert_eq!(store.client_owner("k7q-phone"), None);
         // место снова свободно
         assert!(issue_locked(&vpn, &store, 42, "k7q-laptop").await.is_ok());
+    }
+
+    fn ran(dir: &tempfile::TempDir, marker: &str) -> bool {
+        dir.path().join(marker).exists()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_of_already_gone_config_still_frees_slot() {
+        let (_d, vpn) = vpn_stub();
+        let store = store_with_user(1);
+        store.set_client_owner("k7q-gone", Some(42), 10);
+        delete_locked(&vpn, &store, 42, "k7q-gone").await.unwrap();
+        assert_eq!(store.user_client_count(42), 0);
+        let ev = store.client_events("k7q-gone", 5);
+        assert!(
+            ev.iter()
+                .any(|e| e.kind == "client_remove" && e.actor == Some(42)),
+            "нет события client_remove"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn expired_user_cannot_regen_but_can_delete() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(2);
+        store.set_client_owner("k7q-phone", Some(42), 10);
+        assert!(store.set_user_expiry(42, Some(1)));
+        assert!(matches!(
+            regen_locked(&vpn, &store, 42, "k7q-phone").await,
+            Err(IssueError::Expired)
+        ));
+        assert!(!ran(&d, "regen-k7q-phone"), "скрипт не вызывается");
+        delete_locked(&vpn, &store, 42, "k7q-phone").await.unwrap();
+        assert!(ran(&d, "removed-k7q-phone"));
+        assert_eq!(store.user_client_count(42), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn regen_own_config_logs_event() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(2);
+        store.set_client_owner("k7q-phone", Some(42), 10);
+        let res = regen_locked(&vpn, &store, 42, "k7q-phone").await.unwrap();
+        assert_eq!(res.name, "k7q-phone");
+        assert!(ran(&d, "regen-k7q-phone"));
+        let ev = store.client_events("k7q-phone", 5);
+        assert!(
+            ev.iter().any(|e| e.kind == "regen" && e.actor == Some(42)),
+            "нет события regen"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn foreign_config_refused_under_lock() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(2);
+        store.add_user(43, "Ben", None, 1, 10);
+        store.set_client_owner("bob", Some(43), 10);
+        assert!(matches!(
+            regen_locked(&vpn, &store, 42, "bob").await,
+            Err(IssueError::Script(Error::ClientNotFound(_)))
+        ));
+        assert!(matches!(
+            delete_locked(&vpn, &store, 42, "bob").await,
+            Err(IssueError::Script(Error::ClientNotFound(_)))
+        ));
+        assert!(!ran(&d, "regen-bob") && !ran(&d, "removed-bob"));
+        assert_eq!(store.client_owner("bob"), Some(43));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_owner_write_rolls_back_client() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(2);
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_clients BEFORE INSERT ON clients
+                     BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            issue_locked(&vpn, &store, 42, "k7q-phone").await,
+            Err(IssueError::Script(_))
+        ));
+        assert!(ran(&d, "removed-k7q-phone"), "созданный клиент откатан");
     }
 }

@@ -5564,9 +5564,13 @@ async fn callback_handler(
             }
         }
         Action::MyCard(name) => {
+            // Брошенный ввод метки не должен съесть следующий текст.
+            dialogue.update(State::Idle).await?;
             users::show_my_card(&bot, chat, msg_id, &vpn, &settings, lang, &name).await;
         }
         Action::MyRegenAsk(name) => {
+            // Брошенный ввод метки не должен съесть следующий текст.
+            dialogue.update(State::Idle).await?;
             edit_or_send(
                 &bot,
                 chat,
@@ -5577,9 +5581,13 @@ async fn callback_handler(
             .await;
         }
         Action::MyRegenRun(name) => {
+            // Брошенный ввод метки не должен съесть следующий текст.
+            dialogue.update(State::Idle).await?;
             users::regen_own(&bot, chat, msg_id, &vpn, &settings, lang, uid, &name).await;
         }
         Action::MyDeleteAsk(name) => {
+            // Брошенный ввод метки не должен съесть следующий текст.
+            dialogue.update(State::Idle).await?;
             edit_or_send(
                 &bot,
                 chat,
@@ -5590,6 +5598,8 @@ async fn callback_handler(
             .await;
         }
         Action::MyDeleteRun(name) => {
+            // Брошенный ввод метки не должен съесть следующий текст.
+            dialogue.update(State::Idle).await?;
             users::delete_own(&bot, chat, msg_id, &vpn, &settings, lang, uid, &name).await;
         }
         // Экраны управления пользователями — задачи 6–9.
