@@ -31,8 +31,11 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   удаление откладывается до запуска.
 - **Пауза сроков после восстановления БД бота**: если в снимке есть
   пользователи, сроки приостанавливаются (в том числе на время самого
-  восстановления), владельцы получают сообщение, а возобновляет их кнопка
-  «▶️ Возобновить сроки» в разделе «Пользователи». Если паузу записать не
+  восстановления; если в снимке пользователей нет, пауза снимается сразу
+  после него). Владелец, запустивший восстановление, видит строку «⏸ Сроки
+  пользователей приостановлены — проверьте раздел «Пользователи».» в его
+  результате, остальные владельцы получают её отдельным сообщением, а раздел
+  «Пользователи» показывает баннер паузы с кнопкой «▶️ Возобновить сроки». Если паузу записать не
   удалось, результат восстановления говорит об этом прямо.
 - **Передача существующего конфига** пользователю («👤 Передать
   пользователю») и обратно («↩️ Забрать у пользователя»): имя не меняется,
@@ -76,9 +79,12 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   an extension they issue configs again. While the bot is stopped, deletion
   is postponed until it starts.
 - **Deadlines pause after a bot-DB restore**: when the snapshot contains
-  users, deadlines are paused (also during the restore itself), the owners
-  get a message, and the «▶️ Resume deadlines» button in the «Users» section
-  resumes them. If the pause could not be saved, the restore result says so
+  users, deadlines are paused (also during the restore itself; if the
+  snapshot has no users, the pause is lifted right after it). The owner who
+  ran the restore sees the line «⏸ User deadlines are paused — check the
+  «Users» section.» in its result, the other owners get it as a separate
+  message, and the «Users» section shows a pause banner with the «▶️ Resume
+  deadlines» button. If the pause could not be saved, the restore result says so
   explicitly.
 - **Handing over an existing config** to a user («👤 Hand to a user») and
   taking it back («↩️ Take back from user»): the name stays, the config takes

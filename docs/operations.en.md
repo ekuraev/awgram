@@ -150,9 +150,12 @@ after the snapshot would be lost, and the bot would irreversibly delete the
 configs of the "newly expired". So a restore that includes the bot's DB
 pauses deadlines: the task neither warns nor deletes, and issuing configs
 stays closed for expired users. The pause is in effect during the restore
-itself, not only after it. If the snapshot contains users, the owners get a
-«Deadlines are paused» message and a «▶️ Resume deadlines» button appears in
-the «👥 Users» section. Check the deadlines on the cards and press it — only
+itself, not only after it. If the snapshot contains no users, the pause is
+lifted right after the restore. If it does, the pause stays: the owner who
+ran the restore sees the line «⏸ User deadlines are paused — check the
+«Users» section.» in its result, the other owners get the same line as a
+separate message, and the «👥 Users» section shows a pause banner with the
+«▶️ Resume deadlines» button. Check the deadlines on the cards and press it — only
 then do warnings and deletion start again. If the pause could not be saved,
 the restore result says so explicitly: the deadlines then follow the
 snapshot's dates, so check the «Users» section right away. A snapshot made
