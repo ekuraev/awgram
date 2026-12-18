@@ -32,9 +32,150 @@ pub fn main_menu(lang: Lang, caps: &crate::vpn::InstallerCaps) -> InlineKeyboard
     if caps.block_ru || caps.port || caps.exit_ip {
         rows.push(vec![cb(&i18n::btn_network(lang), "net")]);
     }
+    rows.push(vec![cb(&i18n::btn_users(lang), "users")]);
     rows.push(vec![cb(&i18n::btn_groups(lang), "groups")]);
     rows.push(vec![cb(&i18n::btn_settings(lang), "settings")]);
     InlineKeyboardMarkup::new(rows)
+}
+
+/// Порог метки ⏳ в списке пользователей: осталось не больше трёх дней.
+const USER_SOON_SECS: i64 = 3 * 86_400;
+
+/// Раздел «Пользователи»: `rows` — уже вырезанная страница (пользователь,
+/// занято, лимит). ⛔ — доступ истёк, ⏳ — осталось ≤ 3 дней.
+/// `invites_active` показывает «Отозвать все ссылки», `hold` — «Возобновить
+/// сроки».
+pub fn users_menu(
+    lang: Lang,
+    rows: &[(crate::store::UserRow, i64, i64)],
+    page: usize,
+    pages: usize,
+    invites_active: bool,
+    hold: bool,
+) -> InlineKeyboardMarkup {
+    let now = crate::bot::handlers::now_epoch();
+    let mut kb: Vec<Vec<InlineKeyboardButton>> = rows
+        .iter()
+        .map(|(u, used, limit)| {
+            let mark = match u.expires_at {
+                Some(e) if e <= now => "⛔ ",
+                Some(e) if e - now <= USER_SOON_SECS => "⏳ ",
+                _ => "",
+            };
+            vec![cb(
+                &format!("{mark}{} · {used}/{limit}", i18n::user_label(u)),
+                &format!("u:card:{}", u.user_id),
+            )]
+        })
+        .collect();
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push(cb("◀️", &format!("users:p:{}", page - 1)));
+    }
+    if page + 1 < pages {
+        nav.push(cb("▶️", &format!("users:p:{}", page + 1)));
+    }
+    if !nav.is_empty() {
+        kb.push(nav);
+    }
+    kb.push(vec![cb(&i18n::btn_user_add(lang), "u:add")]);
+    kb.push(vec![cb(&i18n::btn_user_invite(lang), "u:inv")]);
+    if invites_active {
+        kb.push(vec![cb(&i18n::btn_user_invites_revoke(lang), "u:invrev")]);
+    }
+    if hold {
+        kb.push(vec![cb(&i18n::btn_users_resume(lang), "u:resume")]);
+    }
+    kb.push(vec![cb(&i18n::btn_back(lang), "menu")]);
+    InlineKeyboardMarkup::new(kb)
+}
+
+pub fn user_card_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(&i18n::btn_user_configs(lang), &format!("u:cfg:{uid}"))],
+        vec![
+            cb(&i18n::btn_user_limit(lang), &format!("u:lim:{uid}")),
+            cb(&i18n::btn_user_expiry(lang), &format!("u:exp:{uid}")),
+        ],
+        vec![cb(&i18n::btn_user_delete(lang), &format!("u:del:{uid}"))],
+        vec![cb(&i18n::btn_history_back(lang), "users")],
+    ])
+}
+
+/// Конфиги пользователя: каждый открывает обычную карточку клиента.
+pub fn user_configs_menu(lang: Lang, uid: i64, names: &[String]) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = names
+        .iter()
+        .map(|n| vec![cb(&format!("📱 {n}"), &format!("client:{n}"))])
+        .collect();
+    rows.push(vec![cb(
+        &i18n::btn_history_back(lang),
+        &format!("u:card:{uid}"),
+    )]);
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Запрос личного лимита: «По умолчанию» сбрасывает его.
+pub fn user_limit_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(
+            &i18n::btn_user_limit_default(lang),
+            &format!("u:limdef:{uid}"),
+        )],
+        vec![cb(&i18n::btn_history_back(lang), &format!("u:card:{uid}"))],
+    ])
+}
+
+pub fn user_expiry_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            cb(
+                &i18n::btn_user_exp_add(lang, 30),
+                &format!("u:expadd:30:{uid}"),
+            ),
+            cb(
+                &i18n::btn_user_exp_add(lang, 90),
+                &format!("u:expadd:90:{uid}"),
+            ),
+            cb(
+                &i18n::btn_user_exp_add(lang, 365),
+                &format!("u:expadd:365:{uid}"),
+            ),
+        ],
+        vec![cb(
+            &i18n::btn_user_exp_custom(lang),
+            &format!("u:expc:{uid}"),
+        )],
+        vec![cb(
+            &i18n::btn_user_exp_never(lang),
+            &format!("u:expclr:{uid}"),
+        )],
+        vec![cb(&i18n::btn_history_back(lang), &format!("u:card:{uid}"))],
+    ])
+}
+
+pub fn user_delete_choice_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(
+            &i18n::btn_user_delete_keep(lang),
+            &format!("u:delkeep:{uid}"),
+        )],
+        vec![cb(
+            &i18n::btn_delete_with_clients(lang),
+            &format!("u:delall:{uid}"),
+        )],
+        vec![cb(&i18n::btn_history_back(lang), &format!("u:card:{uid}"))],
+    ])
+}
+
+pub fn confirm_user_delete_all_menu(lang: Lang, uid: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(
+            &i18n::btn_delete_with_clients(lang),
+            &format!("u:delallyes:{uid}"),
+        )],
+        vec![cb(&i18n::btn_history_back(lang), &format!("u:card:{uid}"))],
+    ])
 }
 
 /// Кнопки экрана «Сеть» — только поддержанные инсталлером действия.
@@ -347,6 +488,7 @@ pub fn settings_menu(
     deliver_conf: bool,
     deliver_qr: bool,
     deliver_link: bool,
+    user_limit: i64,
 ) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
         vec![
@@ -392,6 +534,10 @@ pub fn settings_menu(
             } else {
                 "set:link:on"
             },
+        )],
+        vec![cb(
+            &i18n::btn_user_default_limit(lang, user_limit),
+            "set:ulimit",
         )],
         vec![cb(&i18n::btn_back(lang), "menu")],
     ])
@@ -1942,10 +2088,11 @@ mod tests {
 
     #[test]
     fn settings_menu_toggles_psk_data_by_current_value() {
-        let data_off = all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true));
+        let data_off =
+            all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true, 2));
         assert!(data_off.contains(&"set:psk:on".to_string()));
         assert!(!data_off.contains(&"set:psk:off".to_string()));
-        let data_on = all_callback_data(&settings_menu(Lang::Ru, true, false, true, true, true));
+        let data_on = all_callback_data(&settings_menu(Lang::Ru, true, false, true, true, true, 2));
         assert!(data_on.contains(&"set:psk:off".to_string()));
         assert!(data_on.contains(&"set:lang:ru".to_string()));
         assert!(data_on.contains(&"set:lang:en".to_string()));
@@ -1954,9 +2101,10 @@ mod tests {
 
     #[test]
     fn settings_menu_toggles_slug_data_by_current_value() {
-        let data_off = all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true));
+        let data_off =
+            all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true, 2));
         assert!(data_off.contains(&"set:slug:on".to_string()));
-        let data_on = all_callback_data(&settings_menu(Lang::Ru, false, true, true, true, true));
+        let data_on = all_callback_data(&settings_menu(Lang::Ru, false, true, true, true, true, 2));
         assert!(data_on.contains(&"set:slug:off".to_string()));
     }
 
@@ -1983,7 +2131,7 @@ mod tests {
 
     #[test]
     fn settings_menu_has_deliver_toggles() {
-        let data = all_callback_data(&settings_menu(Lang::Ru, true, false, true, false, true));
+        let data = all_callback_data(&settings_menu(Lang::Ru, true, false, true, false, true, 2));
         assert!(data.contains(&"set:conf:off".to_string())); // on → эмитит off
         assert!(!data.contains(&"set:conf:on".to_string()));
         assert!(data.contains(&"set:qr:on".to_string())); // off → эмитит on
@@ -2504,5 +2652,121 @@ mod tests {
         let d = all_callback_data(&net_port_partial_menu(Lang::Ru));
         assert!(d.contains(&"regen_all".to_string()));
         assert!(d.contains(&"net".to_string()));
+    }
+
+    fn test_user(id: i64, name: &str, expires_at: Option<i64>) -> crate::store::UserRow {
+        crate::store::UserRow {
+            user_id: id,
+            name: name.to_string(),
+            username: None,
+            prefix: "u".to_string(),
+            max_configs: None,
+            expires_at,
+            warn_stage: 0,
+            expired_done: false,
+            added_at: 0,
+            added_by: 1,
+        }
+    }
+
+    fn label_texts(kb: &InlineKeyboardMarkup) -> Vec<String> {
+        kb.inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| b.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn users_menu_paginates_and_marks_expiry() {
+        let now = crate::bot::handlers::now_epoch();
+        let rows: Vec<_> = (0..8)
+            .map(|i| match i {
+                0 => (test_user(i, "Старый", Some(now - 10)), 1, 2),
+                1 => (test_user(i, "Скоро", Some(now + 86_400)), 0, 2),
+                2 => (test_user(i, "", None), 0, 2),
+                _ => (test_user(i, &format!("u{i}"), None), 0, 2),
+            })
+            .collect();
+        let kb = users_menu(Lang::Ru, &rows, 0, 2, false, false);
+        let data = all_callback_data(&kb);
+        assert!(data.contains(&"users:p:1".to_string()));
+        assert!(!data.contains(&"users:p:-1".to_string()));
+        assert!(data.contains(&"u:card:0".to_string()));
+        let labels = label_texts(&kb);
+        assert!(labels[0].starts_with('⛔'), "{labels:?}");
+        assert!(labels[0].ends_with("1/2"));
+        assert!(labels[1].starts_with('⏳'), "{labels:?}");
+        assert_eq!(labels[2], "ID 2 · 0/2");
+        // Вторая страница: «назад» есть, «вперёд» нет.
+        let last = all_callback_data(&users_menu(Lang::Ru, &rows, 1, 2, false, false));
+        assert!(last.contains(&"users:p:0".to_string()));
+        assert!(!last.contains(&"users:p:2".to_string()));
+    }
+
+    #[test]
+    fn users_menu_optional_buttons() {
+        let none = all_callback_data(&users_menu(Lang::Ru, &[], 0, 1, false, false));
+        assert!(none.contains(&"u:add".to_string()));
+        assert!(none.contains(&"u:inv".to_string()));
+        assert!(!none.contains(&"u:invrev".to_string()));
+        assert!(!none.contains(&"u:resume".to_string()));
+        let all = all_callback_data(&users_menu(Lang::Ru, &[], 0, 1, true, true));
+        assert!(all.contains(&"u:invrev".to_string()));
+        assert!(all.contains(&"u:resume".to_string()));
+    }
+
+    #[test]
+    fn user_card_menu_has_all_actions() {
+        let data = all_callback_data(&user_card_menu(Lang::Ru, 77));
+        for d in ["u:cfg:77", "u:lim:77", "u:exp:77", "u:del:77", "users"] {
+            assert!(data.contains(&d.to_string()), "missing {d}");
+        }
+    }
+
+    #[test]
+    fn user_expiry_and_delete_menus_carry_id() {
+        let data = all_callback_data(&user_expiry_menu(Lang::Ru, 5));
+        for d in [
+            "u:expadd:30:5",
+            "u:expadd:90:5",
+            "u:expadd:365:5",
+            "u:expc:5",
+            "u:expclr:5",
+            "u:card:5",
+        ] {
+            assert!(data.contains(&d.to_string()), "missing {d}");
+        }
+        let data = all_callback_data(&user_delete_choice_menu(Lang::Ru, 5));
+        for d in ["u:delkeep:5", "u:delall:5", "u:card:5"] {
+            assert!(data.contains(&d.to_string()), "missing {d}");
+        }
+        let data = all_callback_data(&confirm_user_delete_all_menu(Lang::Ru, 5));
+        assert!(data.contains(&"u:delallyes:5".to_string()));
+        let data = all_callback_data(&user_limit_menu(Lang::Ru, 5));
+        assert!(data.contains(&"u:limdef:5".to_string()));
+    }
+
+    #[test]
+    fn user_configs_menu_opens_client_cards() {
+        let names = vec!["u1-phone".to_string()];
+        let data = all_callback_data(&user_configs_menu(Lang::Ru, 9, &names));
+        assert!(data.contains(&"client:u1-phone".to_string()));
+        assert!(data.contains(&"u:card:9".to_string()));
+    }
+
+    #[test]
+    fn main_menu_has_users_button() {
+        let data = all_callback_data(&main_menu(Lang::Ru, &no_caps()));
+        let users = data.iter().position(|d| d == "users").expect("users");
+        let groups = data.iter().position(|d| d == "groups").expect("groups");
+        assert!(users < groups);
+    }
+
+    #[test]
+    fn settings_menu_has_default_limit_button() {
+        let kb = settings_menu(Lang::Ru, false, false, true, true, true, 3);
+        assert!(all_callback_data(&kb).contains(&"set:ulimit".to_string()));
+        assert!(label_of(&kb, "set:ulimit").unwrap().contains('3'));
     }
 }

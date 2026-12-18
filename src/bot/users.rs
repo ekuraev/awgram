@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::i18n::{self, Lang};
 use crate::store::{EventKind, Store, UserRow};
 use crate::vpn::model::AddResult;
-use crate::vpn::validate::{user_config_name, USER_LABEL_MAX};
+use crate::vpn::validate::{extend_deadline, user_config_name, USER_LABEL_MAX};
 use crate::vpn::Vpn;
 
 /// Можно ли сейчас выпустить ещё один конфиг.
@@ -434,6 +434,342 @@ fn script_note(lang: Lang, name: &str, op: &str, e: IssueError) -> Option<String
     }
 }
 
+// ---- раздел «👥 Пользователи» у владельца ----
+
+/// Пользователей на странице списка.
+pub const USERS_PER_PAGE: usize = 8;
+
+/// Верхняя граница личного лимита (и лимита по умолчанию) — как в `store`.
+const LIMIT_MAX: i64 = crate::store::USER_LIMIT_MAX;
+
+/// Лимит из текста: целое 0–50, пробелы по краям не мешают.
+pub fn parse_limit(raw: &str) -> Option<i64> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (0..=LIMIT_MAX).contains(n))
+}
+
+/// Что делать со сроком доступа пользователя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryChange {
+    /// Прибавить секунд к текущему сроку (или к «сейчас», если он прошёл).
+    Add(i64),
+    /// Снять срок.
+    Clear,
+}
+
+/// Новый срок по текущему — чистая часть `change_expiry`.
+pub fn apply_expiry(current: Option<i64>, change: ExpiryChange, now: i64) -> Option<i64> {
+    match change {
+        ExpiryChange::Add(secs) => Some(extend_deadline(current, secs, now)),
+        ExpiryChange::Clear => None,
+    }
+}
+
+async fn render_users(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    page: usize,
+    note: Option<String>,
+) {
+    let users = store.list_users();
+    let pages = users.len().div_ceil(USERS_PER_PAGE).max(1);
+    let page = page.min(pages - 1);
+    let rows: Vec<_> = users
+        .iter()
+        .skip(page * USERS_PER_PAGE)
+        .take(USERS_PER_PAGE)
+        .map(|u| {
+            (
+                u.clone(),
+                store.user_client_count(u.user_id),
+                store.user_limit(u),
+            )
+        })
+        .collect();
+    let title = if users.is_empty() {
+        i18n::users_empty(lang)
+    } else {
+        i18n::users_title(lang, users.len())
+    };
+    let text = match note {
+        Some(n) => format!("{n}\n\n{title}"),
+        None => title,
+    };
+    let kb = menu::users_menu(
+        lang,
+        &rows,
+        page,
+        pages,
+        store.active_user_invites(now_epoch()) > 0,
+        store.users_expiry_hold(),
+    );
+    edit_or_send(bot, chat, msg_id, text, kb).await;
+}
+
+pub async fn show_users(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    page: usize,
+) {
+    render_users(bot, chat, msg_id, lang, store, page, None).await;
+}
+
+/// Карточка пользователя; `note` — итог только что выполненного действия.
+/// Пользователя нет (удалён, пока шёл диалог) — список с пометкой.
+pub async fn show_user_card(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+    note: Option<String>,
+) {
+    let Some(u) = store.user(uid) else {
+        render_users(
+            bot,
+            chat,
+            msg_id,
+            lang,
+            store,
+            0,
+            Some(i18n::user_not_found(lang)),
+        )
+        .await;
+        return;
+    };
+    let card = i18n::user_card(
+        lang,
+        &u,
+        store.user_client_count(uid),
+        store.user_limit(&u),
+        now_epoch(),
+    );
+    let text = match note {
+        Some(n) => format!("{n}\n\n{card}"),
+        None => card,
+    };
+    edit_or_send(bot, chat, msg_id, text, menu::user_card_menu(lang, uid)).await;
+}
+
+pub async fn show_user_configs(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+) {
+    let Some(u) = store.user(uid) else {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    };
+    let names = store.user_client_names(uid);
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        i18n::user_configs_title(lang, &i18n::user_label(&u), names.len()),
+        menu::user_configs_menu(lang, uid, &names),
+    )
+    .await;
+}
+
+pub async fn show_user_expiry_menu(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    uid: i64,
+) {
+    let Some(u) = store.user(uid) else {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    };
+    edit_or_send(
+        bot,
+        chat,
+        msg_id,
+        i18n::user_expiry_title(lang, u.expires_at),
+        menu::user_expiry_menu(lang, uid),
+    )
+    .await;
+}
+
+/// Сохраняет личный лимит (`None` — по умолчанию) и показывает карточку.
+/// Значение вне 0–50 хранилище не проверяет — это забота вызывающего.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_limit(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    actor: i64,
+    uid: i64,
+    limit: Option<i64>,
+) {
+    if limit.is_some_and(|n| !(0..=LIMIT_MAX).contains(&n)) || !store.set_user_limit(uid, limit) {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    }
+    store.log_event(
+        now_epoch(),
+        EventKind::UserLimit,
+        None,
+        Some(actor),
+        Some(&format!(
+            "user={uid} max={}",
+            limit.map_or_else(|| "default".to_string(), |n| n.to_string())
+        )),
+    );
+    let note = i18n::user_limit_set(lang, limit);
+    show_user_card(bot, chat, msg_id, lang, store, uid, Some(note)).await;
+}
+
+/// Меняет срок доступа и показывает карточку. Продление отсчитывается от
+/// текущей даты окончания, если она в будущем, иначе от «сейчас».
+#[allow(clippy::too_many_arguments)]
+pub async fn change_expiry(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    lang: Lang,
+    store: &Store,
+    actor: i64,
+    uid: i64,
+    change: ExpiryChange,
+) {
+    let Some(u) = store.user(uid) else {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    };
+    let now = now_epoch();
+    let new = apply_expiry(u.expires_at, change, now);
+    if !store.set_user_expiry(uid, new) {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    }
+    store.log_event(
+        now,
+        EventKind::UserExpiry,
+        None,
+        Some(actor),
+        Some(&format!(
+            "user={uid} until={}",
+            new.map_or_else(|| "none".to_string(), |t| t.to_string())
+        )),
+    );
+    let note = i18n::user_expiry_set(lang, new);
+    show_user_card(bot, chat, msg_id, lang, store, uid, Some(note)).await;
+}
+
+/// Удаление пользователя владельцем под замком ростера (выпуск пользователем
+/// тоже под ним — между удалением конфигов и строки ничего не проскочит).
+/// `with_configs` — сначала снести все живые конфиги; если хоть один не
+/// удалился, пользователя не трогаем и возвращаем, сколько осталось.
+pub(super) async fn remove_user_locked(
+    vpn: &Vpn,
+    store: &Store,
+    actor: i64,
+    uid: i64,
+    with_configs: bool,
+) -> Result<(), usize> {
+    let _roster = vpn.roster_lock().lock().await;
+    if with_configs {
+        let mut failed = 0usize;
+        for name in store.user_client_names(uid) {
+            match vpn.remove(&name).await {
+                // Уже нет на сервере — место освобождается так же.
+                Ok(()) | Err(Error::ClientNotFound(_)) => {
+                    store.mark_client_removed(&name, now_epoch());
+                    store.log_event(
+                        now_epoch(),
+                        EventKind::ClientRemove,
+                        Some(&name),
+                        Some(actor),
+                        Some("user_delete"),
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    tracing::error!(error = %e, client = %name, "remove при удалении пользователя провалился");
+                }
+            }
+        }
+        if failed > 0 {
+            return Err(failed);
+        }
+    }
+    store.remove_user(uid);
+    store.log_event(
+        now_epoch(),
+        EventKind::UserRemove,
+        None,
+        Some(actor),
+        Some(&format!(
+            "user={uid} configs={}",
+            if with_configs { "removed" } else { "kept" }
+        )),
+    );
+    Ok(())
+}
+
+/// Кнопки «Оставить конфиги»/«Удалить вместе с конфигами»: удаляет
+/// пользователя, пишет ему «доступ отозван» (ошибка отправки не важна) и
+/// возвращает владельца в список.
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_user(
+    bot: &Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+    vpn: &Vpn,
+    store: &Store,
+    lang: Lang,
+    actor: i64,
+    uid: i64,
+    with_configs: bool,
+) {
+    let Some(u) = store.user(uid) else {
+        show_user_card(bot, chat, msg_id, lang, store, uid, None).await;
+        return;
+    };
+    let label = i18n::user_label(&u);
+    let pid = if with_configs {
+        progress(bot, chat, msg_id, i18n::user_delete_running(lang)).await
+    } else {
+        msg_id
+    };
+    match remove_user_locked(vpn, store, actor, uid, with_configs).await {
+        Ok(()) => {
+            let _ = bot
+                .send_message(ChatId(uid), i18n::user_access_revoked(store.lang(uid)))
+                .await;
+            let note = i18n::user_deleted(lang, &label, with_configs);
+            render_users(bot, chat, pid, lang, store, 0, Some(note)).await;
+        }
+        Err(left) => {
+            edit_or_send(
+                bot,
+                chat,
+                pid,
+                i18n::user_delete_partial(lang, &label, left),
+                menu::user_card_menu(lang, uid),
+            )
+            .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +829,7 @@ case "$1" in
   remove)
     : > "{d}/removed-$2"
     case "$2" in
+      *-bad) exit 3 ;;
       *-gone) echo '{{"command":"remove","ok":false,"results":[{{"name":"'"$2"'","status":"not_found"}}]}}'; exit 1 ;;
     esac
     echo '{{"command":"remove","ok":true,"results":[{{"name":"'"$2"'","status":"removed"}}]}}'
@@ -710,5 +1047,86 @@ esac
             Err(IssueError::Script(_))
         ));
         assert!(ran(&d, "removed-k7q-phone"), "созданный клиент откатан");
+    }
+
+    #[test]
+    fn parse_limit_input() {
+        for (raw, want) in [
+            ("0", Some(0)),
+            ("50", Some(50)),
+            (" 7 ", Some(7)),
+            ("51", None),
+            ("-1", None),
+            ("2.5", None),
+            ("", None),
+            ("abc", None),
+        ] {
+            assert_eq!(parse_limit(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn apply_expiry_extends_from_future_deadline_or_now() {
+        let now = 1_000;
+        let day = 86_400;
+        assert_eq!(
+            apply_expiry(Some(now + day), ExpiryChange::Add(day), now),
+            Some(now + 2 * day)
+        );
+        assert_eq!(
+            apply_expiry(Some(now - 5), ExpiryChange::Add(day), now),
+            Some(now + day)
+        );
+        assert_eq!(
+            apply_expiry(None, ExpiryChange::Add(day), now),
+            Some(now + day)
+        );
+        assert_eq!(
+            apply_expiry(Some(now + day), ExpiryChange::Clear, now),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn remove_user_with_configs_removes_all_and_logs() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(3);
+        store.set_client_owner("k7q-a", Some(42), 10);
+        store.set_client_owner("k7q-gone", Some(42), 10);
+        remove_user_locked(&vpn, &store, 1, 42, true).await.unwrap();
+        assert!(ran(&d, "removed-k7q-a"));
+        assert!(store.user(42).is_none());
+        assert_eq!(store.user_client_count(42), 0);
+        assert!(store
+            .client_events("k7q-a", 5)
+            .iter()
+            .any(|e| e.kind == "client_remove"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn remove_user_keeping_configs_unlinks_them() {
+        let (d, vpn) = vpn_stub();
+        let store = store_with_user(3);
+        store.set_client_owner("k7q-a", Some(42), 10);
+        remove_user_locked(&vpn, &store, 1, 42, false)
+            .await
+            .unwrap();
+        assert!(!ran(&d, "removed-k7q-a"), "конфиг не тронут");
+        assert!(store.user(42).is_none());
+        assert_eq!(store.client_owner("k7q-a"), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_config_removal_keeps_the_user() {
+        let (_d, vpn) = vpn_stub();
+        let store = store_with_user(3);
+        store.set_client_owner("k7q-ok", Some(42), 10);
+        store.set_client_owner("k7q-bad", Some(42), 10);
+        assert_eq!(remove_user_locked(&vpn, &store, 1, 42, true).await, Err(1));
+        assert!(store.user(42).is_some(), "пользователь остался");
+        assert_eq!(store.user_client_names(42), vec!["k7q-bad".to_string()]);
     }
 }

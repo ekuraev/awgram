@@ -1350,6 +1350,7 @@ async fn show_settings(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, s
             settings.deliver_conf(),
             settings.deliver_qr(),
             settings.deliver_link(),
+            settings.user_max_default(),
         ),
     )
     .await;
@@ -1720,11 +1721,112 @@ async fn message_handler(
                 None => dialogue.update(State::Idle).await?,
             }
         }
-        // Диалоги управления пользователями — задачи 6–9.
-        State::AwaitingUserLimit { .. }
-        | State::AwaitingUserExpiry { .. }
-        | State::AwaitingUserDefaultLimit { .. }
-        | State::AwaitingUserPick { .. } => {
+        State::AwaitingUserLimit {
+            uid: target,
+            prompt,
+        } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            match users::parse_limit(msg.text().unwrap_or_default()) {
+                Some(n) => {
+                    dialogue.update(State::Idle).await?;
+                    users::set_limit(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        lang,
+                        &settings,
+                        uid,
+                        target,
+                        Some(n),
+                    )
+                    .await;
+                }
+                None => {
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        i18n::bad_user_limit(lang),
+                        menu::user_limit_menu(lang, target),
+                    )
+                    .await;
+                }
+            }
+        }
+        State::AwaitingUserExpiry {
+            uid: target,
+            prompt,
+        } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            match crate::vpn::validate::expiry_to_secs(msg.text().unwrap_or_default()) {
+                Ok(secs) => {
+                    dialogue.update(State::Idle).await?;
+                    users::change_expiry(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        lang,
+                        &settings,
+                        uid,
+                        target,
+                        users::ExpiryChange::Add(secs),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        format!(
+                            "{}\n\n{}",
+                            i18n::bad_expiry(lang),
+                            i18n::ask_custom_expiry(lang)
+                        ),
+                        menu::user_expiry_menu(lang, target),
+                    )
+                    .await;
+                }
+            }
+        }
+        State::AwaitingUserDefaultLimit { prompt } => {
+            if !role.is_owner() {
+                dialogue.update(State::Idle).await?;
+                return Ok(());
+            }
+            match users::parse_limit(msg.text().unwrap_or_default()) {
+                Some(n) => {
+                    settings.set_user_max_default(n);
+                    settings.log_event(
+                        now_epoch(),
+                        EventKind::UserLimit,
+                        None,
+                        Some(uid),
+                        Some(&format!("default={n}")),
+                    );
+                    dialogue.update(State::Idle).await?;
+                    show_settings(&bot, msg.chat.id, prompt, lang, &settings).await;
+                }
+                None => {
+                    edit_or_send(
+                        &bot,
+                        msg.chat.id,
+                        prompt,
+                        i18n::bad_user_limit(lang),
+                        menu::cancel_menu(lang),
+                    )
+                    .await;
+                }
+            }
+        }
+        // Выбор людей из Telegram — задача 7.
+        State::AwaitingUserPick { .. } => {
             dialogue.update(State::Idle).await?;
             bot.send_message(msg.chat.id, session_expired_text(lang))
                 .await?;
@@ -5602,26 +5704,135 @@ async fn callback_handler(
             dialogue.update(State::Idle).await?;
             users::delete_own(&bot, chat, msg_id, &vpn, &settings, lang, uid, &name).await;
         }
-        // Экраны управления пользователями — задачи 6–9.
-        Action::Users
-        | Action::UsersPage(_)
-        | Action::UserCard(_)
-        | Action::UserConfigs(_)
-        | Action::UserLimitAsk(_)
-        | Action::UserLimitDefault(_)
-        | Action::UserExpiryMenu(_)
-        | Action::UserExpiryAdd(_, _)
-        | Action::UserExpiryCustomAsk(_)
-        | Action::UserExpiryClear(_)
-        | Action::UserDeleteAsk(_)
-        | Action::UserDeleteKeep(_)
-        | Action::UserDeleteAllAsk(_)
-        | Action::UserDeleteAllYes(_)
-        | Action::UserAddPick
+        // Раздел «Пользователи» у владельца. Любой переход сбрасывает
+        // брошенный текстовый ввод, чтобы он не съел следующее сообщение.
+        Action::Users => {
+            dialogue.update(State::Idle).await?;
+            users::show_users(&bot, chat, msg_id, lang, &settings, 0).await;
+        }
+        Action::UsersPage(page) => {
+            dialogue.update(State::Idle).await?;
+            users::show_users(&bot, chat, msg_id, lang, &settings, page).await;
+        }
+        Action::UserCard(id) => {
+            dialogue.update(State::Idle).await?;
+            users::show_user_card(&bot, chat, msg_id, lang, &settings, id, None).await;
+        }
+        Action::UserConfigs(id) => {
+            dialogue.update(State::Idle).await?;
+            users::show_user_configs(&bot, chat, msg_id, lang, &settings, id).await;
+        }
+        Action::UserLimitAsk(id) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_user_limit(lang),
+                menu::user_limit_menu(lang, id),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingUserLimit {
+                    uid: id,
+                    prompt: msg_id,
+                })
+                .await?;
+        }
+        Action::UserLimitDefault(id) => {
+            dialogue.update(State::Idle).await?;
+            users::set_limit(&bot, chat, msg_id, lang, &settings, uid, id, None).await;
+        }
+        Action::UserExpiryMenu(id) => {
+            dialogue.update(State::Idle).await?;
+            users::show_user_expiry_menu(&bot, chat, msg_id, lang, &settings, id).await;
+        }
+        Action::UserExpiryAdd(id, days) => {
+            dialogue.update(State::Idle).await?;
+            let change = users::ExpiryChange::Add(i64::from(days) * 86_400);
+            users::change_expiry(&bot, chat, msg_id, lang, &settings, uid, id, change).await;
+        }
+        Action::UserExpiryCustomAsk(id) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_custom_expiry(lang),
+                menu::user_expiry_menu(lang, id),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingUserExpiry {
+                    uid: id,
+                    prompt: msg_id,
+                })
+                .await?;
+        }
+        Action::UserExpiryClear(id) => {
+            dialogue.update(State::Idle).await?;
+            let change = users::ExpiryChange::Clear;
+            users::change_expiry(&bot, chat, msg_id, lang, &settings, uid, id, change).await;
+        }
+        Action::UserDeleteAsk(id) => {
+            dialogue.update(State::Idle).await?;
+            match settings.user(id) {
+                Some(u) => {
+                    edit_or_send(
+                        &bot,
+                        chat,
+                        msg_id,
+                        i18n::user_delete_choice(
+                            lang,
+                            &i18n::user_label(&u),
+                            settings.user_client_count(id),
+                        ),
+                        menu::user_delete_choice_menu(lang, id),
+                    )
+                    .await;
+                }
+                None => users::show_user_card(&bot, chat, msg_id, lang, &settings, id, None).await,
+            }
+        }
+        Action::UserDeleteKeep(id) => {
+            users::delete_user(&bot, chat, msg_id, &vpn, &settings, lang, uid, id, false).await;
+        }
+        Action::UserDeleteAllAsk(id) => match settings.user(id) {
+            Some(u) => {
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::confirm_user_delete_all(
+                        lang,
+                        &i18n::user_label(&u),
+                        settings.user_client_count(id),
+                    ),
+                    menu::confirm_user_delete_all_menu(lang, id),
+                )
+                .await;
+            }
+            None => users::show_user_card(&bot, chat, msg_id, lang, &settings, id, None).await,
+        },
+        Action::UserDeleteAllYes(id) => {
+            users::delete_user(&bot, chat, msg_id, &vpn, &settings, lang, uid, id, true).await;
+        }
+        Action::SetUserLimitAsk => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::ask_user_default_limit(lang),
+                menu::cancel_menu(lang),
+            )
+            .await;
+            dialogue
+                .update(State::AwaitingUserDefaultLimit { prompt: msg_id })
+                .await?;
+        }
+        // Добавление и ссылки-приглашения — задачи 7–8.
+        Action::UserAddPick
         | Action::UserInvite
         | Action::UserInviteRevoke
         | Action::UsersExpiryResume
-        | Action::SetUserLimitAsk
         | Action::AssignAsk(_)
         | Action::AssignTo(_, _)
         | Action::Unassign(_)
@@ -6379,8 +6590,8 @@ mod tests {
                 Some("family"),
             ),
             menu::language_select(),
-            menu::settings_menu(Lang::Ru, false, false, false, false, false),
-            menu::settings_menu(Lang::Ru, true, true, true, true, true),
+            menu::settings_menu(Lang::Ru, false, false, false, false, false, 2),
+            menu::settings_menu(Lang::Ru, true, true, true, true, true, 2),
             menu::bulk_count_menu(Lang::Ru),
             menu::bulk_expiry_menu(Lang::Ru),
             menu::psk_step(Lang::Ru, false),

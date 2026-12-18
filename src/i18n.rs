@@ -3227,6 +3227,248 @@ pub fn my_confirm_delete(lang: Lang, name: &str) -> String {
     }
 }
 
+// --- раздел «Пользователи» у владельца ---
+fn pick(lang: Lang, ru: &str, en: &str) -> String {
+    match lang {
+        Lang::Ru => ru,
+        Lang::En => en,
+    }
+    .to_string()
+}
+/// Как человека показывают в списках: имя, а без него — `ID {id}`.
+pub fn user_label(u: &crate::store::UserRow) -> String {
+    if u.name.trim().is_empty() {
+        format!("ID {}", u.user_id)
+    } else {
+        u.name.clone()
+    }
+}
+pub fn btn_users(lang: Lang) -> String {
+    pick(lang, "👥 Пользователи", "👥 Users")
+}
+pub fn users_title(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::Ru => format!("👥 <b>Пользователи</b> ({count}):"),
+        Lang::En => format!("👥 <b>Users</b> ({count}):"),
+    }
+}
+pub fn users_empty(lang: Lang) -> String {
+    pick(
+        lang,
+        "👥 <b>Пользователи</b>\nПока никого нет. Добавьте человека или отправьте ссылку-приглашение.",
+        "👥 <b>Users</b>\nNobody yet. Add someone or send an invite link.",
+    )
+}
+pub fn btn_user_add(lang: Lang) -> String {
+    pick(lang, "➕ Добавить", "➕ Add")
+}
+pub fn btn_user_invite(lang: Lang) -> String {
+    pick(lang, "🔗 Ссылка-приглашение", "🔗 Invite link")
+}
+pub fn btn_user_invites_revoke(lang: Lang) -> String {
+    pick(lang, "Отозвать все ссылки", "Revoke all links")
+}
+pub fn btn_users_resume(lang: Lang) -> String {
+    pick(lang, "▶️ Возобновить сроки", "▶️ Resume deadlines")
+}
+pub fn user_not_found(lang: Lang) -> String {
+    pick(lang, "Пользователь не найден.", "User not found.")
+}
+/// Карточка пользователя; `limit_default` — лимит не личный.
+pub fn user_card(lang: Lang, u: &crate::store::UserRow, used: i64, limit: i64, now: i64) -> String {
+    let who = if u.name.trim().is_empty() {
+        format!("ID {}", u.user_id)
+    } else {
+        let at = u
+            .username
+            .as_deref()
+            .map(|n| format!(" (@{})", html_escape(n)))
+            .unwrap_or_default();
+        format!("{}{at} · ID {}", html_escape(&u.name), u.user_id)
+    };
+    let default = match (lang, u.max_configs) {
+        (_, Some(_)) => "",
+        (Lang::Ru, None) => " (лимит по умолчанию)",
+        (Lang::En, None) => " (default limit)",
+    };
+    let expired = u.expires_at.is_some_and(|e| e <= now);
+    let access = match (lang, u.expires_at) {
+        (Lang::Ru, None) => "Доступ: бессрочно".to_string(),
+        (Lang::En, None) => "Access: no end date".to_string(),
+        (Lang::Ru, Some(t)) => format!(
+            "Доступ: до {}{}",
+            fmt_date(t),
+            if expired { " ⛔ истёк" } else { "" }
+        ),
+        (Lang::En, Some(t)) => format!(
+            "Access: until {}{}",
+            fmt_date(t),
+            if expired { " ⛔ expired" } else { "" }
+        ),
+    };
+    match lang {
+        Lang::Ru => format!(
+            "👤 <b>{who}</b>\nКонфиги: {used} из {limit}{default}\n{access}\nДобавлен: {}",
+            fmt_date(u.added_at)
+        ),
+        Lang::En => format!(
+            "👤 <b>{who}</b>\nConfigs: {used} of {limit}{default}\n{access}\nAdded: {}",
+            fmt_date(u.added_at)
+        ),
+    }
+}
+pub fn btn_user_configs(lang: Lang) -> String {
+    pick(lang, "🔑 Конфиги", "🔑 Configs")
+}
+pub fn btn_user_limit(lang: Lang) -> String {
+    pick(lang, "🔢 Лимит", "🔢 Limit")
+}
+pub fn btn_user_expiry(lang: Lang) -> String {
+    pick(lang, "⏳ Срок", "⏳ Deadline")
+}
+pub fn btn_user_delete(lang: Lang) -> String {
+    pick(lang, "🗑 Удалить пользователя", "🗑 Delete user")
+}
+pub fn user_configs_title(lang: Lang, label: &str, count: usize) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!("🔑 Конфиги <b>{n}</b> ({count}):"),
+        Lang::En => format!("🔑 Configs of <b>{n}</b> ({count}):"),
+    }
+}
+pub fn ask_user_limit(lang: Lang) -> String {
+    pick(
+        lang,
+        "Введите лимит конфигов (0–50) или нажмите «По умолчанию»:",
+        "Enter the config limit (0–50) or press “Default”:",
+    )
+}
+pub fn bad_user_limit(lang: Lang) -> String {
+    pick(
+        lang,
+        "⚠️ Нужно целое число от 0 до 50. Введите ещё раз:",
+        "⚠️ An integer from 0 to 50 is required. Try again:",
+    )
+}
+pub fn btn_user_limit_default(lang: Lang) -> String {
+    pick(lang, "По умолчанию", "Default")
+}
+pub fn user_limit_set(lang: Lang, limit: Option<i64>) -> String {
+    match (lang, limit) {
+        (Lang::Ru, Some(n)) => format!("✅ Лимит: {n}."),
+        (Lang::Ru, None) => "✅ Лимит по умолчанию.".to_string(),
+        (Lang::En, Some(n)) => format!("✅ Limit: {n}."),
+        (Lang::En, None) => "✅ Default limit.".to_string(),
+    }
+}
+pub fn user_expiry_title(lang: Lang, expires_at: Option<i64>) -> String {
+    let cur = match (lang, expires_at) {
+        (Lang::Ru, Some(t)) => format!("до {}", fmt_date(t)),
+        (Lang::Ru, None) => "бессрочно".to_string(),
+        (Lang::En, Some(t)) => format!("until {}", fmt_date(t)),
+        (Lang::En, None) => "no end date".to_string(),
+    };
+    match lang {
+        Lang::Ru => format!("⏳ <b>Срок доступа</b>: {cur}\nСрок прибавляется к текущей дате окончания (истёкший — к сегодняшнему дню)."),
+        Lang::En => format!("⏳ <b>Access deadline</b>: {cur}\nTime is added to the current end date (an expired one — to today)."),
+    }
+}
+pub fn btn_user_exp_add(lang: Lang, days: u32) -> String {
+    match (lang, days) {
+        (Lang::Ru, 365) => "+1 год".to_string(),
+        (Lang::En, 365) => "+1 year".to_string(),
+        (Lang::Ru, d) => format!("+{d} дней"),
+        (Lang::En, d) => format!("+{d} days"),
+    }
+}
+pub fn btn_user_exp_custom(lang: Lang) -> String {
+    pick(lang, "✏️ Ввести", "✏️ Enter")
+}
+pub fn btn_user_exp_never(lang: Lang) -> String {
+    pick(lang, "♾ Бессрочно", "♾ No end date")
+}
+pub fn user_expiry_set(lang: Lang, expires_at: Option<i64>) -> String {
+    match (lang, expires_at) {
+        (Lang::Ru, Some(t)) => format!("✅ Доступ до {}.", fmt_date(t)),
+        (Lang::Ru, None) => "✅ Доступ бессрочный.".to_string(),
+        (Lang::En, Some(t)) => format!("✅ Access until {}.", fmt_date(t)),
+        (Lang::En, None) => "✅ Access has no end date.".to_string(),
+    }
+}
+pub fn user_delete_choice(lang: Lang, label: &str, configs: i64) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!(
+            "🗑 Удалить пользователя <b>{n}</b>?\nУ него {configs} конфиг(ов). Выберите, что сделать с ними:"
+        ),
+        Lang::En => format!(
+            "🗑 Delete user <b>{n}</b>?\nThey have {configs} config(s). Choose what to do with them:"
+        ),
+    }
+}
+pub fn btn_user_delete_keep(lang: Lang) -> String {
+    pick(lang, "🔓 Оставить конфиги", "🔓 Keep configs")
+}
+pub fn confirm_user_delete_all(lang: Lang, label: &str, configs: i64) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!(
+            "⚠️ Удалить <b>{n}</b> и его конфиги ({configs})? Они перестанут работать, вернуть их нельзя."
+        ),
+        Lang::En => format!(
+            "⚠️ Delete <b>{n}</b> and their configs ({configs})? They will stop working for good."
+        ),
+    }
+}
+pub fn user_delete_running(lang: Lang) -> String {
+    pick(
+        lang,
+        "🗑 Удаляю конфиги пользователя…",
+        "🗑 Removing the user's configs…",
+    )
+}
+pub fn user_deleted(lang: Lang, label: &str, configs_removed: bool) -> String {
+    let n = html_escape(label);
+    match (lang, configs_removed) {
+        (Lang::Ru, true) => format!("✅ Пользователь <b>{n}</b> и его конфиги удалены."),
+        (Lang::Ru, false) => format!("✅ Пользователь <b>{n}</b> удалён, конфиги остались."),
+        (Lang::En, true) => format!("✅ User <b>{n}</b> and their configs deleted."),
+        (Lang::En, false) => format!("✅ User <b>{n}</b> deleted, configs kept."),
+    }
+}
+pub fn user_delete_partial(lang: Lang, label: &str, left: usize) -> String {
+    let n = html_escape(label);
+    match lang {
+        Lang::Ru => format!(
+            "⚠️ Не удалось удалить конфигов: {left}. Пользователь <b>{n}</b> оставлен — повторите позже."
+        ),
+        Lang::En => format!(
+            "⚠️ Could not delete {left} config(s). User <b>{n}</b> was kept — try again later."
+        ),
+    }
+}
+/// Сообщение самому пользователю при удалении.
+pub fn user_access_revoked(lang: Lang) -> String {
+    pick(
+        lang,
+        "⛔ Ваш доступ отозван.",
+        "⛔ Your access has been revoked.",
+    )
+}
+pub fn btn_user_default_limit(lang: Lang, n: i64) -> String {
+    match lang {
+        Lang::Ru => format!("👥 Лимит конфигов по умолчанию: {n}"),
+        Lang::En => format!("👥 Default config limit: {n}"),
+    }
+}
+pub fn ask_user_default_limit(lang: Lang) -> String {
+    pick(
+        lang,
+        "Введите лимит конфигов по умолчанию для пользователей (0–50):",
+        "Enter the default config limit for users (0–50):",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
