@@ -43,12 +43,20 @@ pub fn choose_language(mode: LangMode) -> String {
 }
 
 // --- меню ---
-pub fn menu_title(lang: Lang) -> String {
-    match lang {
-        Lang::Ru => "🔐 <b>AmneziaWG</b>",
-        Lang::En => "🔐 <b>AmneziaWG</b>",
+/// `service` — уже экранированное своё название сервиса (или `None` — по умолчанию).
+pub fn menu_title(lang: Lang, service: Option<&str>) -> String {
+    match service {
+        Some(s) => service_line(s),
+        None => match lang {
+            Lang::Ru => "🔐 <b>AmneziaWG</b>",
+            Lang::En => "🔐 <b>AmneziaWG</b>",
+        }
+        .to_string(),
     }
-    .to_string()
+}
+/// Своё название сервиса жирным (значение уже экранировано).
+pub fn service_line(service: &str) -> String {
+    format!("<b>{service}</b>")
 }
 pub fn btn_clients(lang: Lang) -> String {
     match lang {
@@ -2689,12 +2697,9 @@ pub fn btn_switch_group(lang: Lang) -> String {
 }
 /// Заголовок главного меню для группового админа (аналог `menu_title` с
 /// указанием текущей группы).
-pub fn ga_menu_title(lang: Lang, group: &str) -> String {
+pub fn ga_menu_title(lang: Lang, group: &str, service: Option<&str>) -> String {
     let group = html_escape(group);
-    match lang {
-        Lang::Ru => format!("🔐 <b>AmneziaWG</b> · 🗂 {group}"),
-        Lang::En => format!("🔐 <b>AmneziaWG</b> · 🗂 {group}"),
-    }
+    format!("{} · 🗂 {group}", menu_title(lang, service))
 }
 pub fn quota_reached(lang: Lang, quota: i64) -> String {
     match lang {
@@ -3813,6 +3818,21 @@ pub fn users_expiry_resumed(lang: Lang) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_title_default_and_custom() {
+        assert_eq!(menu_title(Lang::Ru, None), "🔐 <b>AmneziaWG</b>");
+        assert_eq!(menu_title(Lang::En, Some("⚡ Nord")), "<b>⚡ Nord</b>");
+        assert_eq!(
+            ga_menu_title(Lang::Ru, "<fam>", Some("Nord")),
+            "<b>Nord</b> · 🗂 &lt;fam&gt;"
+        );
+        assert_eq!(
+            ga_menu_title(Lang::En, "fam", None),
+            "🔐 <b>AmneziaWG</b> · 🗂 fam"
+        );
+        assert_eq!(service_line("Nord"), "<b>Nord</b>");
+    }
+
     use super::*;
 
     #[test]
@@ -3999,7 +4019,7 @@ mod tests {
             mtime: 1,
         };
         for l in [Lang::Ru, Lang::En] {
-            assert!(!menu_title(l).is_empty());
+            assert!(!menu_title(l, None).is_empty());
             for mode in [
                 crate::texts::LangMode::Both,
                 crate::texts::LangMode::Ru,

@@ -626,6 +626,18 @@ pub(super) fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// Своё название сервиса для языка зрителя (уже экранированное) или `None`.
+pub(crate) fn service_name(store: &Store, lang: Lang) -> Option<String> {
+    crate::texts::render(
+        store,
+        crate::texts::Slot::ServiceName,
+        lang,
+        None,
+        None,
+        None,
+    )
+}
+
 /// Уводит синхронную работу с реактора — как `collector` уводит запись
 /// статистики. Операции с бэкапами это tar/gzip, sha256 по сотням мегабайт и
 /// SQLite: секунды заблокированного потока, за которые бот перестал бы
@@ -2959,7 +2971,11 @@ async fn message_handler(
                             let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
                             bot.send_message(
                                 msg.chat.id,
-                                render::pad_width(&i18n::ga_menu_title(lang, &gname)),
+                                render::pad_width(&i18n::ga_menu_title(
+                                    lang,
+                                    &gname,
+                                    service_name(&settings, lang).as_deref(),
+                                )),
                             )
                             .reply_markup(menu::ga_main_menu(
                                 lang,
@@ -2985,10 +3001,16 @@ async fn message_handler(
                         users::show_my_configs(&bot, msg.chat.id, None, lang, &settings, uid).await;
                     }
                     Role::Owner | Role::Denied => {
-                        bot.send_message(msg.chat.id, render::pad_width(&i18n::menu_title(lang)))
-                            .reply_markup(menu::main_menu(lang, &vpn.caps().await))
-                            .parse_mode(ParseMode::Html)
-                            .await?;
+                        bot.send_message(
+                            msg.chat.id,
+                            render::pad_width(&i18n::menu_title(
+                                lang,
+                                service_name(&settings, lang).as_deref(),
+                            )),
+                        )
+                        .reply_markup(menu::main_menu(lang, &vpn.caps().await))
+                        .parse_mode(ParseMode::Html)
+                        .await?;
                     }
                 }
             }
@@ -3790,7 +3812,11 @@ async fn callback_handler(
                             &bot,
                             chat,
                             msg_id,
-                            i18n::ga_menu_title(lang, &gname),
+                            i18n::ga_menu_title(
+                                lang,
+                                &gname,
+                                service_name(&settings, lang).as_deref(),
+                            ),
                             menu::ga_main_menu(
                                 lang,
                                 groups.len() > 1,
@@ -3811,7 +3837,7 @@ async fn callback_handler(
                         &bot,
                         chat,
                         msg_id,
-                        i18n::menu_title(lang),
+                        i18n::menu_title(lang, service_name(&settings, lang).as_deref()),
                         menu::main_menu(lang, &vpn.caps().await),
                     )
                     .await;
@@ -3833,7 +3859,7 @@ async fn callback_handler(
                     &bot,
                     chat,
                     msg_id,
-                    i18n::ga_menu_title(lang, &gname),
+                    i18n::ga_menu_title(lang, &gname, service_name(&settings, lang).as_deref()),
                     menu::ga_main_menu(lang, groups.len() > 1, settings.user(uid).is_some()),
                 )
                 .await;
@@ -4888,7 +4914,7 @@ async fn callback_handler(
                         &bot,
                         chat,
                         msg_id,
-                        i18n::menu_title(l),
+                        i18n::menu_title(l, service_name(&settings, l).as_deref()),
                         home_menu(&role, l, &vpn.caps().await, &settings, uid),
                     )
                     .await;

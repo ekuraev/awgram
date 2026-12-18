@@ -5,7 +5,7 @@
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, KeyboardRemove, MessageId, ParseMode, UsersShared};
 
-use crate::bot::handlers::{edit_or_send, now_epoch, progress};
+use crate::bot::handlers::{edit_or_send, now_epoch, progress, service_name};
 use crate::bot::{menu, render};
 use crate::error::Error;
 use crate::i18n::{self, Lang};
@@ -157,6 +157,30 @@ pub(super) async fn delete_locked(
 
 // ---- экраны ----
 
+/// Чистая сборка текста «Моих конфигов»: строка названия сервиса (если задано)
+/// сверху, затем заголовок, срок доступа и, при исчерпанном лимите, пометка.
+/// Новые блоки экрана добавляются сюда.
+fn my_screen_text(
+    lang: Lang,
+    service: Option<&str>,
+    used: i64,
+    limit: i64,
+    expires_at: Option<i64>,
+    full: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(s) = service {
+        lines.push(i18n::service_line(s));
+    }
+    lines.push(i18n::my_configs_title(lang, used, limit));
+    lines.push(i18n::my_access_line(lang, expires_at));
+    if full {
+        lines.push(String::new());
+        lines.push(i18n::my_limit_reached(lang));
+    }
+    lines.join("\n")
+}
+
 /// Текст и клавиатура «Моих конфигов». Истёкшему (и потерявшему строку в
 /// users) — только сообщение об истечении. Групповому админу — «Назад» в его
 /// меню; пользователю этот экран домашний, возвращаться некуда.
@@ -173,16 +197,17 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
     if gate == IssueGate::Expired {
         return expired();
     }
-    let mut lines = vec![
-        i18n::my_configs_title(lang, used, limit),
-        i18n::my_access_line(lang, u.expires_at),
-    ];
-    if gate == IssueGate::Full {
-        lines.push(String::new());
-        lines.push(i18n::my_limit_reached(lang));
-    }
+    let service = service_name(store, lang);
+    let text = my_screen_text(
+        lang,
+        service.as_deref(),
+        used,
+        limit,
+        u.expires_at,
+        gate == IssueGate::Full,
+    );
     (
-        lines.join("\n"),
+        text,
         menu::my_configs_menu(lang, &names, gate == IssueGate::Ok, ga, store.lang_mode()),
     )
 }
@@ -1171,6 +1196,33 @@ pub async fn join_by_invite(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn my_screen_text_has_service_line_only_when_set() {
+        let plain = my_screen_text(Lang::Ru, None, 1, 3, Some(100), false);
+        assert!(
+            plain.starts_with("🔑"),
+            "без названия первая строка — заголовок: {plain}"
+        );
+        let named = my_screen_text(Lang::Ru, Some("Nord"), 1, 3, Some(100), false);
+        let mut it = named.lines();
+        assert_eq!(it.next(), Some("<b>Nord</b>"));
+        assert!(it.next().unwrap().starts_with("🔑"));
+        assert!(!plain.contains("Nord"));
+        assert_eq!(named.lines().skip(1).collect::<Vec<_>>().join("\n"), plain);
+        let full = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true);
+        assert!(full.contains(&i18n::my_limit_reached(Lang::Ru)));
+    }
+
+    #[test]
+    fn service_name_reads_stored_text() {
+        let store = Store::open_in_memory();
+        assert_eq!(crate::bot::handlers::service_name(&store, Lang::Ru), None);
+        assert!(store.set_text(crate::texts::Slot::ServiceName, Lang::Ru, "⚡ Nord"));
+        assert_eq!(
+            crate::bot::handlers::service_name(&store, Lang::Ru).as_deref(),
+            Some("⚡ Nord")
+        );
+    }
     #[test]
     fn assign_guard() {
         let store = Store::open_in_memory();
