@@ -1309,6 +1309,31 @@ fn group_for_new_client(
     }
 }
 
+/// Привязка строки только что созданного клиента: группа (атомарно с квотой
+/// для нового клиента с группой) и хозяин. Строка с этим именем могла остаться
+/// от удалённого клиента — «воскресшая» не должна унаследовать ни его группу,
+/// ни пользователя-хозяина, поэтому оба сбрасываются безусловно. При recreate
+/// хозяин сохраняется (клиент тот же, пересоздаются только ключи).
+fn bind_new_client(
+    store: &Store,
+    name: &str,
+    group: Option<i64>,
+    recreate: bool,
+    now: i64,
+) -> crate::store::QuotaAssign {
+    let outcome = match group {
+        Some(gid) if !recreate => store.try_assign_client_group(name, gid, now),
+        _ => {
+            store.assign_client_group(name, group, now);
+            crate::store::QuotaAssign::Assigned
+        }
+    };
+    if !recreate && !store.set_client_owner(name, None, now) {
+        tracing::error!(client = name, "не удалось сбросить хозяина нового клиента");
+    }
+    outcome
+}
+
 /// Нужен ли откат создания: не-recreate клиент не влез в квоту группы
 /// (проиграна гонка — ранняя проверка прошла, атомарная привязка нет).
 fn add_needs_quota_rollback(recreate: bool, outcome: &crate::store::QuotaAssign) -> bool {
@@ -3034,19 +3059,7 @@ async fn finish_add(
             // вызов. Recreate и клиент без группы — как раньше (квота не
             // растёт / не применима); безусловность вызова при group=None
             // сохраняется — см. комментарий про «воскресшую» строку выше.
-            let outcome = match group {
-                Some(gid) if !recreate => settings.try_assign_client_group(name, gid, now_epoch()),
-                _ => {
-                    settings.assign_client_group(name, group, now_epoch());
-                    crate::store::QuotaAssign::Assigned
-                }
-            };
-            // Новый клиент под ранее пользовательским именем не наследует
-            // хозяина «воскресшей» строки (как и группу выше). При recreate
-            // владелец сохраняется.
-            if !recreate {
-                settings.set_client_owner(name, None, now_epoch());
-            }
+            let outcome = bind_new_client(settings, name, group, recreate, now_epoch());
             if add_needs_quota_rollback(recreate, &outcome) {
                 // Компенсация: клиент создан, но в группу не влез — удаляем
                 // его и показываем «квота исчерпана». Артефакты не выдаём:
@@ -3465,9 +3478,7 @@ async fn finish_bulk(
                 // после удаления клиента с чужим group_id — bulk всегда
                 // owner-only и без группы, поэтому явно отвязываем строку,
                 // а не оставляем «воскресшую» привязку от прежнего клиента.
-                settings.assign_client_group(&r.name, None, now_epoch());
-                // То же для владельца-пользователя «воскресшей» строки.
-                settings.set_client_owner(&r.name, None, now_epoch());
+                bind_new_client(settings, &r.name, None, false, now_epoch());
             }
             // 5. Альбом .conf — одним sendMediaGroup (только если включён и есть
             // что отправлять; пустой альбом Telegram отклонит).
@@ -6124,6 +6135,34 @@ pub fn schema() -> teloxide::dispatching::UpdateHandler<Box<dyn std::error::Erro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bind_new_client_resets_stale_owner_but_recreate_keeps_it() {
+        let store = Store::open_in_memory();
+        // (a) имя когда-то принадлежало пользователю и было удалено
+        store.set_client_owner("k7q-phone", Some(10), 1);
+        store.mark_client_removed("k7q-phone", 2);
+        let out = bind_new_client(&store, "k7q-phone", None, false, 3);
+        assert_eq!(out, crate::store::QuotaAssign::Assigned);
+        assert_eq!(store.client_owner("k7q-phone"), None);
+        assert!(store.client_live("k7q-phone"));
+        // (b) recreate: хозяин остаётся
+        store.set_client_owner("mine", Some(10), 1);
+        bind_new_client(&store, "mine", None, true, 4);
+        assert_eq!(store.client_owner("mine"), Some(10));
+        // (c) группа: новый клиент в группе без квоты, и «воскресший» без группы
+        let g = store.create_group("fam", 1).expect("группа");
+        store.set_client_owner("grp", Some(10), 1);
+        store.mark_client_removed("grp", 2);
+        assert_eq!(
+            bind_new_client(&store, "grp", Some(g), false, 5),
+            crate::store::QuotaAssign::Assigned
+        );
+        assert_eq!(store.client_group("grp"), Some(g));
+        assert_eq!(store.client_owner("grp"), None);
+        bind_new_client(&store, "grp", None, false, 6);
+        assert_eq!(store.client_group("grp"), None);
+    }
+
     use super::*;
 
     #[test]

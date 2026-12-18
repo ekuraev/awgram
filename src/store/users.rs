@@ -507,24 +507,6 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn recreated_name_is_ownerless() {
-        let s = Store::open_in_memory();
-        s.set_client_owner("k7q-phone", Some(10), 1);
-        s.mark_client_removed("k7q-phone", 2);
-        // как finish_add без recreate: группа и владелец сбрасываются явно
-        s.assign_client_group("k7q-phone", None, 3);
-        assert_eq!(
-            s.client_owner("k7q-phone"),
-            Some(10),
-            "строка помнит хозяина"
-        );
-        assert!(s.set_client_owner("k7q-phone", None, 3));
-        assert_eq!(s.client_owner("k7q-phone"), None);
-        assert!(s.client_live("k7q-phone"));
-        assert!(!s.has_user_clients());
-    }
-
     use super::*;
     use crate::store::INVITE_TTL_SECS;
 
