@@ -160,6 +160,64 @@ pub fn validate_expiry(input: &str) -> Result<String, ValidateError> {
     }
 }
 
+/// Длина префикса пользователя в имени конфига (`k7q` в `k7q-phone`).
+pub const USER_PREFIX_LEN: usize = 3;
+
+/// Самая длинная метка конфига пользователя: префикс(3) + `-` + метка(11) = 15,
+/// то есть `ANDROID_NAME_MAX`.
+pub const USER_LABEL_MAX: usize = ANDROID_NAME_MAX - USER_PREFIX_LEN - 1;
+
+/// Префикс пользователя: `^[a-z][a-z0-9]{2}$`.
+pub fn is_user_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == USER_PREFIX_LEN
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Имя конфига пользователя `{prefix}-{label}`: пробелы в метке → дефис (как в
+/// `normalize_name`), метка 1–11 символов из `[A-Za-z0-9_-]`, не начинается с
+/// дефиса. Слишком длинная метка — ошибка, а не обрезка.
+pub fn user_config_name(prefix: &str, label: &str) -> Result<String, ValidateError> {
+    let label = label.split_whitespace().collect::<Vec<_>>().join("-");
+    let ok = is_user_prefix(prefix)
+        && !label.is_empty()
+        && label.len() <= USER_LABEL_MAX
+        && !label.starts_with('-')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if ok {
+        Ok(format!("{prefix}-{label}"))
+    } else {
+        Err(ValidateError::BadName)
+    }
+}
+
+/// Срок вида `12h`/`10d`/`3w` (формат `validate_expiry`) → секунды.
+pub fn expiry_to_secs(input: &str) -> Result<i64, ValidateError> {
+    let v = validate_expiry(input)?;
+    let (num, unit) = v.split_at(v.len() - 1);
+    let n: i64 = num.parse().map_err(|_| ValidateError::BadExpiry)?;
+    let unit_secs = match unit {
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => 604_800, // "w": validate_expiry пропускает только h/d/w
+    };
+    Ok(n * unit_secs)
+}
+
+/// Новая дата окончания при продлении: база — текущая дата, если она в
+/// будущем, иначе `now` (истёкший доступ продлевается от сегодня).
+pub fn extend_deadline(current: Option<i64>, add_secs: i64, now: i64) -> i64 {
+    current
+        .filter(|&c| c > now)
+        .unwrap_or(now)
+        .saturating_add(add_secs)
+}
+
 /// Параметры клиента, которые бот умеет менять через `manage modify`.
 /// CLI-имена совпадают с ключами в клиентском .conf (PersistentKeepalive/DNS/AllowedIPs/Endpoint).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -987,6 +1045,50 @@ mod tests {
             normalize_name("--flag", Some("k3x9f")).unwrap(),
             "k3x9f---flag"
         );
+    }
+
+    #[test]
+    fn user_config_name_rules() {
+        assert_eq!(user_config_name("k7q", "phone").unwrap(), "k7q-phone");
+        assert_eq!(
+            user_config_name("k7q", " my  phone ").unwrap(),
+            "k7q-my-phone"
+        );
+        assert_eq!(user_config_name("k7q", "12345678901").unwrap().len(), 15);
+        for bad in ["", "   ", "123456789012", "телефон", "-x", "a/b", "a;rm"] {
+            assert_eq!(
+                user_config_name("k7q", bad),
+                Err(ValidateError::BadName),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_prefix_shape() {
+        for good in ["k7q", "abc", "a00"] {
+            assert!(is_user_prefix(good), "{good:?}");
+        }
+        for bad in ["", "k7", "k7qq", "7kq", "K7q", "k-q", "кк7"] {
+            assert!(!is_user_prefix(bad), "{bad:?}");
+        }
+        // невалидный префикс отклоняется и в user_config_name
+        assert_eq!(user_config_name("K7q", "x"), Err(ValidateError::BadName));
+    }
+
+    #[test]
+    fn expiry_to_secs_units() {
+        assert_eq!(expiry_to_secs("12h"), Ok(43_200));
+        assert_eq!(expiry_to_secs("10d"), Ok(864_000));
+        assert_eq!(expiry_to_secs("3w"), Ok(1_814_400));
+        assert!(expiry_to_secs("07d").is_err() && expiry_to_secs("5m").is_err());
+    }
+
+    #[test]
+    fn extend_deadline_base() {
+        assert_eq!(extend_deadline(None, 100, 1000), 1100);
+        assert_eq!(extend_deadline(Some(500), 100, 1000), 1100); // истёкший — от now
+        assert_eq!(extend_deadline(Some(2000), 100, 1000), 2100); // будущий — от него
     }
 
     #[test]
