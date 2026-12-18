@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::backup::format::{self, FileKind, Meta, DB_NAME};
 use crate::error::{Error, Result};
-use crate::store::{BackupKind, BackupRow, Store};
+use crate::store::{BackupKind, BackupRow, Store, UsersHold};
 use crate::vpn::{BackupFile, Vpn};
 
 /// Адрес бэкапа в callback: бандл бота (`<ts>`) или pre-restore снапшот
@@ -489,10 +489,18 @@ pub fn extract_inner(vpn: &Vpn, ts: &str) -> Result<(tempfile::TempDir, PathBuf)
 /// Достаёт снимок БД из бандла и накатывает его. Ошибку возвращает текстом,
 /// а не `Error`: вызывается уже ПОСЛЕ восстановления AWG, и наверх она едет
 /// как поле `RestoreOutcome::db_error`, а не как провал всей операции.
-fn restore_db(store: &Store, bundle: &Path, tmp_dir: &Path) -> std::result::Result<(), String> {
+/// Стоп сроков выставляет сам `Store::restore_from` под замком БД. Ошибка:
+/// текст и `Some(стоп)`, если данные снимка всё же стали живыми.
+fn restore_db(
+    store: &Store,
+    bundle: &Path,
+    tmp_dir: &Path,
+) -> std::result::Result<UsersHold, (String, Option<UsersHold>)> {
     let db = tmp_dir.join(DB_NAME);
-    format::extract_entry(bundle, DB_NAME, &db).map_err(|e| e.to_string())?;
-    store.restore_from(&db).map_err(|e| e.to_string())
+    format::extract_entry(bundle, DB_NAME, &db).map_err(|e| (e.to_string(), None))?;
+    store
+        .restore_from(&db, true)
+        .map_err(|f| (f.error.to_string(), f.hold))
 }
 
 pub async fn restore(
@@ -568,29 +576,33 @@ pub async fn restore(
                             return Err(blocking_err(e));
                         }
                     };
+                // Таблица users откатилась к снимку: продления, сделанные
+                // после него, потеряны, и задача сроков удалила бы конфиги
+                // «вновь истёкших» безвозвратно. Стоп по новой БД уже
+                // выставил `restore_from`; здесь — только отчёт.
+                let mut report = |hold: UsersHold| match hold {
+                    UsersHold::NotNeeded => {}
+                    UsersHold::Set => out.users_hold = true,
+                    UsersHold::Failed => out.users_hold_failed = true,
+                };
                 match res {
-                    Ok(()) => {
+                    Ok(hold) => {
+                        report(hold);
                         out.db = true;
-                        // Таблица users откатилась к снимку: продления, сделанные
-                        // после него, потеряны, и задача сроков удалила бы
-                        // конфиги «вновь истёкших» безвозвратно. Стоп ставим
-                        // заново уже после замены БД (снимок его затёр); без
-                        // пользователей стоп не нужен — снимаем.
-                        if store.list_users().is_empty() {
-                            store.set_users_expiry_hold(false);
-                        } else if store.set_users_expiry_hold(true) {
-                            out.users_hold = true;
-                        } else {
-                            tracing::error!("БД восстановлена, а стоп сроков не записался");
-                            out.users_hold_failed = true;
-                        }
                     }
                     // AWG уже восстановлен — откатывать нечего и незачем.
                     // Сообщаем ровно то, что произошло, отдельной строкой.
-                    // Живой осталась прежняя БД с верными сроками — стоп
-                    // возвращаем к прежнему значению.
-                    Err(e) => {
-                        store.set_users_expiry_hold(was_held);
+                    Err((e, hold)) => {
+                        match hold {
+                            // Живой осталась прежняя БД с верными сроками —
+                            // стоп возвращаем к прежнему значению.
+                            None => {
+                                store.set_users_expiry_hold(was_held);
+                            }
+                            // Упала миграция: данные снимка уже живые, стоп
+                            // по ним выставлен — не откатываем.
+                            Some(hold) => report(hold),
+                        }
                         tracing::error!(
                             error = %e,
                             backup = %row.name,
@@ -1297,41 +1309,84 @@ exit 1
         assert!(dir.path().join("restore_called").exists());
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn restore_reports_db_failure_when_snapshot_breaks_migration() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_k, vpn, store) = stub(dir.path());
-        let awg = dir.path().join("awg_bad_db.tar.gz");
+    /// Бандл, снимок БД в котором проходит проверки формата (integrity_check
+    /// ok, схема не новее текущей), но `Store::restore_from` на нём падает
+    /// уже после копирования: батч v1 создаёт `settings` без IF NOT EXISTS, а
+    /// таблица уже есть. `extra_sql` — что ещё положить в снимок.
+    fn bundle_breaking_migration(dir: &Path, vpn: &Vpn, ts: &str, extra_sql: &str) {
+        let awg = dir.join("awg_bad_db.tar.gz");
         crate::backup::format::tests_support::installer_archive_to(&awg);
-        // Снимок проходит проверки формата (integrity_check ok, схема не
-        // новее текущей), но `Store::restore_from` на нём падает: батч v1
-        // создаёт `settings` без IF NOT EXISTS, а таблица уже есть.
-        let db = dir.path().join("broken_snapshot.db");
+        let db = dir.join("broken_snapshot.db");
         {
             let c = rusqlite::Connection::open(&db).unwrap();
-            c.execute_batch(
+            c.execute_batch(&format!(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                  INSERT INTO meta VALUES('schema_version','0');
-                 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-            )
+                 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 {extra_sql}"
+            ))
             .unwrap();
         }
-        let ts = "2026-03-04_05-06-08.000";
         std::fs::create_dir_all(vpn.bot_backups_dir()).unwrap();
         format::build_bundle(
-            &bundle_path(&vpn, ts),
+            &bundle_path(vpn, ts),
             &awg,
             Some(&db),
             &handmade_meta(&awg, true),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn restore_reports_db_failure_when_snapshot_breaks_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        let ts = "2026-03-04_05-06-08.000";
+        // в снимке стоп включён, а пользователей нет — стоп снимается
+        bundle_breaking_migration(
+            dir.path(),
+            &vpn,
+            ts,
+            "INSERT INTO settings VALUES('users_expiry_hold','true');",
+        );
 
         let out = restore(&vpn, &store, &Key::Bundle(ts.into()), true)
             .await
             .unwrap();
         assert!(out.awg && !out.db);
         assert!(out.db_error.is_some());
+        assert!(!out.users_hold && !out.users_hold_failed);
+        assert!(!store.users_expiry_hold());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn migration_failure_with_users_keeps_hold_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_k, vpn, store) = stub(dir.path());
+        let ts = "2026-03-04_05-06-09.000";
+        // данные снимка стали живыми, в них есть пользователь, а стоп в
+        // снимке снят — стоп должен остаться включённым, не откатиться
+        bundle_breaking_migration(
+            dir.path(),
+            &vpn,
+            ts,
+            "INSERT INTO settings VALUES('users_expiry_hold','false');
+             CREATE TABLE users(user_id INTEGER PRIMARY KEY);
+             INSERT INTO users VALUES(42);",
+        );
+        assert!(!store.users_expiry_hold());
+
+        let out = restore(&vpn, &store, &Key::Bundle(ts.into()), true)
+            .await
+            .unwrap();
+        assert!(out.awg && !out.db && out.db_error.is_some());
+        assert!(out.users_hold && !out.users_hold_failed);
+        assert!(
+            store.users_expiry_hold(),
+            "стоп включён, хотя до восстановления был снят"
+        );
     }
 
     #[test]

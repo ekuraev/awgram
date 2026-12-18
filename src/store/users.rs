@@ -29,6 +29,17 @@ pub struct UserRow {
     pub added_by: i64,
 }
 
+/// Стоп сроков после восстановления БД (`Store::restore_from`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsersHold {
+    /// Пользователей в восстановленной БД нет — стоп снят.
+    NotNeeded,
+    /// Пользователи есть — стоп включён.
+    Set,
+    /// Пользователи есть, а стоп не записался.
+    Failed,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum UserAdd {
     Added(UserRow),
@@ -285,6 +296,41 @@ impl Store {
     /// false — не записалось (ошибка БД, залогирована).
     pub fn set_users_expiry_hold(&self, on: bool) -> bool {
         self.try_set_json(KEY_EXPIRY_HOLD, &on)
+    }
+
+    /// Стоп сроков для только что восстановленной БД — на соединении, которое
+    /// `Store::restore_from` держит под замком: между заменой БД и записью
+    /// стопа никто не увидит значение из снимка. Есть пользователи — стоп
+    /// включается, нет — снимается (без них он не нужен). Не читается таблица
+    /// users (снимок без неё) — пользователей нет: задача сроков их тоже не
+    /// увидит.
+    pub(super) fn apply_restore_hold(c: &rusqlite::Connection) -> UsersHold {
+        let has_users = c
+            .query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| v > 0)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "не удалось проверить пользователей восстановленной БД");
+                false
+            });
+        let written = c.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=?2",
+            rusqlite::params![KEY_EXPIRY_HOLD, if has_users { "true" } else { "false" }],
+        );
+        match (has_users, written) {
+            (true, Ok(_)) => UsersHold::Set,
+            (true, Err(e)) => {
+                tracing::error!(error = %e, "БД восстановлена, а стоп сроков не записался");
+                UsersHold::Failed
+            }
+            (false, Ok(_)) => UsersHold::NotNeeded,
+            (false, Err(e)) => {
+                tracing::warn!(error = %e, "не удалось снять стоп сроков в восстановленной БД");
+                UsersHold::NotNeeded
+            }
+        }
     }
 
     // ---- владение конфигами ----

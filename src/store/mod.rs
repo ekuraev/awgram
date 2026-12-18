@@ -23,7 +23,7 @@ pub use groups::{
 };
 pub use settings::{BackupFailure, BackupSchedule, Period};
 pub use stats::{PeriodTotals, Sample, TrafficSummary};
-pub use users::{UserAdd, UserInviteUse, UserRow, USER_LIMIT_DEFAULT, USER_LIMIT_MAX};
+pub use users::{UserAdd, UserInviteUse, UserRow, UsersHold, USER_LIMIT_DEFAULT, USER_LIMIT_MAX};
 
 /// SQL-батчи миграций: индекс в массиве + 1 == schema_version после применения.
 /// Только добавлять в конец — существующие батчи менять нельзя (уже применены
@@ -215,16 +215,47 @@ impl Store {
 
     /// Заменяет содержимое живой БД снимком и доводит схему до текущей.
     /// Копирование постранично внутри транзакции назначения: при ошибке
-    /// живая БД остаётся прежней.
-    pub fn restore_from(&self, path: &Path) -> rusqlite::Result<()> {
+    /// копирования живая БД остаётся прежней (`RestoreFailure::hold` — None).
+    /// `hold_if_users` — сразу после миграции, под тем же замком, выставить
+    /// стоп сроков по восстановленной БД (`users::apply_restore_hold`); это
+    /// делается и когда упала миграция — данные снимка тогда уже живые.
+    pub fn restore_from(
+        &self,
+        path: &Path,
+        hold_if_users: bool,
+    ) -> Result<UsersHold, RestoreFailure> {
         let mut conn = self.conn.lock().unwrap();
-        let src = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let not_live = |error| RestoreFailure { error, hold: None };
+        let src = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(not_live)?;
         {
-            let b = rusqlite::backup::Backup::new(&src, &mut conn)?;
-            b.run_to_completion(256, std::time::Duration::from_millis(5), None)?;
+            let b = rusqlite::backup::Backup::new(&src, &mut conn).map_err(not_live)?;
+            b.run_to_completion(256, std::time::Duration::from_millis(5), None)
+                .map_err(not_live)?;
         }
-        migrate(&conn)
+        let migrated = migrate(&conn);
+        let hold = if hold_if_users {
+            Store::apply_restore_hold(&conn)
+        } else {
+            UsersHold::NotNeeded
+        };
+        match migrated {
+            Ok(()) => Ok(hold),
+            Err(error) => Err(RestoreFailure {
+                error,
+                hold: Some(hold),
+            }),
+        }
     }
+}
+
+/// Провал `Store::restore_from`.
+#[derive(Debug)]
+pub struct RestoreFailure {
+    pub error: rusqlite::Error,
+    /// None — живая БД прежняя (не скопировалось). Some — данные снимка уже
+    /// живые (упала миграция), и стоп сроков для них выставлен так.
+    pub hold: Option<UsersHold>,
 }
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -293,9 +324,46 @@ mod tests {
         drop(s2);
         // меняем живую и откатываем из снимка
         live.set_psk_default(false);
-        live.restore_from(&snap).unwrap();
+        live.restore_from(&snap, false).unwrap();
         assert!(live.psk_default());
         assert_eq!(live.schema_version(), Store::current_schema());
+    }
+
+    #[test]
+    fn restore_from_writes_hold_for_restored_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Store::open(&dir.path().join("src.db")).unwrap();
+        let snap_users = dir.path().join("users.db");
+        src.add_user(42, "Ann", None, 1, 10);
+        assert!(src.set_users_expiry_hold(false));
+        src.snapshot_to(&snap_users).unwrap();
+        src.remove_user(42);
+        assert!(src.set_users_expiry_hold(true));
+        let snap_empty = dir.path().join("empty.db");
+        src.snapshot_to(&snap_empty).unwrap();
+
+        let live = Store::open(&dir.path().join("live.db")).unwrap();
+        // пользователи есть, а в снимке стоп снят — после замены он включён
+        assert_eq!(
+            live.restore_from(&snap_users, true).unwrap(),
+            UsersHold::Set
+        );
+        assert!(live.users_expiry_hold());
+        // пользователей нет, а в снимке стоп стоит — снят
+        assert_eq!(
+            live.restore_from(&snap_empty, true).unwrap(),
+            UsersHold::NotNeeded
+        );
+        assert!(!live.users_expiry_hold());
+        // без hold_if_users — значение из снимка как есть
+        live.restore_from(&snap_empty, false).unwrap();
+        assert!(live.users_expiry_hold());
+        // не скопировалось — живая БД прежняя, стоп не трогали
+        let err = live
+            .restore_from(&dir.path().join("missing.db"), true)
+            .unwrap_err();
+        assert!(err.hold.is_none());
+        assert!(live.users_expiry_hold());
     }
 
     #[test]
@@ -311,7 +379,7 @@ mod tests {
             .unwrap();
         }
         let live = Store::open(&dir.path().join("live.db")).unwrap();
-        live.restore_from(&old).unwrap();
+        live.restore_from(&old, false).unwrap();
         assert_eq!(live.schema_version(), Store::current_schema());
         // таблицы v1..v3 появились
         assert!(live.backup_row("x").is_none());
