@@ -337,6 +337,17 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Все групповые админы без повторов (один человек может вести несколько групп).
+    pub fn all_group_admin_ids(&self) -> Vec<i64> {
+        self.with_conn(|c| {
+            let mut stmt =
+                c.prepare("SELECT DISTINCT user_id FROM group_admins ORDER BY user_id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Группы пользователя, отсортированные по имени группы — стабильный
     /// порядок для меню выбора.
     pub fn admin_group_ids(&self, user_id: i64) -> Vec<i64> {
@@ -606,6 +617,20 @@ mod tests {
         store.remove_group_admin(g, 42);
         assert!(store.group_admin_ids(g).is_empty());
         assert!(store.admin_group_ids(42).is_empty());
+    }
+
+    #[test]
+    fn all_group_admin_ids_dedups() {
+        let store = Store::open_in_memory();
+        assert!(store.all_group_admin_ids().is_empty());
+        let a = store.create_group("a", 0).unwrap();
+        let b = store.create_group("b", 0).unwrap();
+        store.add_group_admin(a, 7, 1, 10);
+        store.add_group_admin(b, 7, 1, 10);
+        store.add_group_admin(b, 8, 1, 10);
+        let mut ids = store.all_group_admin_ids();
+        ids.sort();
+        assert_eq!(ids, vec![7, 8]);
     }
 
     #[test]

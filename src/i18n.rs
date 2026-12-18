@@ -480,6 +480,16 @@ pub fn event_label(lang: Lang, kind: &str) -> String {
         (Lang::En, "user_assign") => "👤 handed to a user",
         (Lang::Ru, "user_unassign") => "↩️ забран у пользователя",
         (Lang::En, "user_unassign") => "↩️ taken back from a user",
+        (Lang::Ru, "text_set") => "📝 текст изменён",
+        (Lang::En, "text_set") => "📝 text changed",
+        (Lang::Ru, "text_clear") => "🧹 текст сброшен",
+        (Lang::En, "text_clear") => "🧹 text reset",
+        (Lang::Ru, "texts_import") => "📥 тексты импортированы",
+        (Lang::En, "texts_import") => "📥 texts imported",
+        (Lang::Ru, "text_broadcast") => "📣 рассылка текста",
+        (Lang::En, "text_broadcast") => "📣 text broadcast",
+        (Lang::Ru, "lang_mode") => "🌐 режим языков",
+        (Lang::En, "lang_mode") => "🌐 language mode",
         _ => return kind.to_string(),
     }
     .to_string()
@@ -3793,6 +3803,22 @@ mod tests {
             event_label(Lang::Ru, "user_assign"),
             event_label(Lang::En, "user_assign")
         );
+    }
+
+    #[test]
+    fn event_label_covers_text_kinds() {
+        for kind in [
+            "text_set",
+            "text_clear",
+            "texts_import",
+            "text_broadcast",
+            "lang_mode",
+        ] {
+            for lang in [Lang::Ru, Lang::En] {
+                assert_ne!(event_label(lang, kind), kind, "{kind} без подписи");
+            }
+            assert_ne!(event_label(Lang::Ru, kind), event_label(Lang::En, kind));
+        }
     }
 
     #[test]

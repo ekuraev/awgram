@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
 use crate::store::Store;
+use crate::texts::{LangMode, MotdMeta, Slot};
 use crate::vpn::model::ClientFilter;
 
 /// Формат старого state.json — только для одноразовой миграции.
@@ -122,11 +123,91 @@ impl Store {
         }
     }
 
+    /// Удаляет ключи; `Some(n)` — сколько строк снесено, `None` — ошибка БД (в лог).
+    fn delete_keys(&self, keys: &[String]) -> Option<usize> {
+        let res = self.with_conn(|c| {
+            let mut n = 0;
+            for k in keys {
+                n += c.execute("DELETE FROM settings WHERE key=?1", [k])?;
+            }
+            Ok(n)
+        });
+        match res {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::error!(error = %e, "не удалось удалить настройку");
+                None
+            }
+        }
+    }
+
+    /// Язык человека; при принудительном языке бота сохранённый выбор не трогаем,
+    /// он снова действует после возврата в режим «оба».
     pub fn lang(&self, uid: i64) -> Lang {
+        if let Some(l) = self.lang_mode().forced() {
+            return l;
+        }
         self.get_json(&format!("lang:{uid}")).unwrap_or_default()
     }
     pub fn has_lang(&self, uid: i64) -> bool {
-        self.get_json::<Lang>(&format!("lang:{uid}")).is_some()
+        self.lang_mode().forced().is_some()
+            || self.get_json::<Lang>(&format!("lang:{uid}")).is_some()
+    }
+
+    fn text_key(slot: Slot, lang: Lang) -> String {
+        let l = match lang {
+            Lang::Ru => "ru",
+            Lang::En => "en",
+        };
+        format!("text:{}:{l}", slot.key())
+    }
+    /// Сохранённый текст слота на языке (как записан, без подстановок).
+    pub fn text(&self, slot: Slot, lang: Lang) -> Option<String> {
+        self.get_json(&Self::text_key(slot, lang))
+    }
+    /// Пишет строку как есть: нормализацию делает вызывающий.
+    pub fn set_text(&self, slot: Slot, lang: Lang, html: &str) -> bool {
+        self.try_set_json(&Self::text_key(slot, lang), &html)
+    }
+    /// Сбрасывает слот на обоих языках; у объявления заодно и его параметры.
+    pub fn clear_text(&self, slot: Slot) -> bool {
+        let mut keys = vec![
+            Self::text_key(slot, Lang::Ru),
+            Self::text_key(slot, Lang::En),
+        ];
+        if slot == Slot::Motd {
+            keys.push("motd_meta".to_string());
+        }
+        self.delete_keys(&keys).is_some()
+    }
+
+    pub fn lang_mode(&self) -> LangMode {
+        self.get_json("languages").unwrap_or_default()
+    }
+    pub fn set_lang_mode(&self, m: LangMode) -> bool {
+        self.try_set_json("languages", &m)
+    }
+
+    pub fn motd_meta(&self) -> MotdMeta {
+        self.get_json("motd_meta").unwrap_or_default()
+    }
+    pub fn set_motd_meta(&self, m: &MotdMeta) -> bool {
+        self.try_set_json("motd_meta", m)
+    }
+
+    /// Отметка «приветствие ещё не показано» для нового пользователя.
+    pub fn set_welcome_pending(&self, uid: i64, on: bool) -> bool {
+        let key = format!("welcome_pending:{uid}");
+        if on {
+            self.try_set_json(&key, &true)
+        } else {
+            self.delete_keys(&[key]).is_some()
+        }
+    }
+    /// Читает и снимает отметку; true — приветствие ещё ждало показа.
+    pub fn take_welcome_pending(&self, uid: i64) -> bool {
+        self.delete_keys(&[format!("welcome_pending:{uid}")])
+            .is_some_and(|n| n > 0)
     }
     pub fn set_lang(&self, uid: i64, lang: Lang) {
         self.set_json(&format!("lang:{uid}"), &lang);
@@ -273,10 +354,65 @@ mod tests {
     use super::{BackupFailure, BackupSchedule, Period};
     use crate::i18n::Lang;
     use crate::store::Store;
+    use crate::texts::{Audience, LangMode, MotdMeta, Slot};
     use crate::vpn::model::ClientFilter;
 
     fn store() -> Store {
         Store::open_in_memory()
+    }
+
+    #[test]
+    fn text_set_get_clear() {
+        let s = store();
+        assert_eq!(s.text(Slot::Welcome, Lang::Ru), None);
+        assert!(s.set_text(Slot::Welcome, Lang::Ru, "hi"));
+        assert!(s.set_text(Slot::Welcome, Lang::En, "yo"));
+        assert_eq!(s.text(Slot::Welcome, Lang::Ru).as_deref(), Some("hi"));
+        assert!(s.clear_text(Slot::Welcome));
+        assert_eq!(s.text(Slot::Welcome, Lang::En), None);
+        assert_eq!(s.text(Slot::Welcome, Lang::Ru), None);
+    }
+
+    #[test]
+    fn lang_mode_forces_lang_without_touching_saved() {
+        let s = store();
+        s.set_lang(7, Lang::En);
+        assert!(s.set_lang_mode(LangMode::Ru));
+        assert_eq!(s.lang(7), Lang::Ru);
+        assert!(s.has_lang(99));
+        assert!(s.set_lang_mode(LangMode::Both));
+        assert_eq!(s.lang(7), Lang::En);
+        assert!(!s.has_lang(99));
+    }
+
+    #[test]
+    fn welcome_pending_is_taken_once() {
+        let s = store();
+        assert!(!s.take_welcome_pending(5));
+        s.set_welcome_pending(5, true);
+        assert!(s.take_welcome_pending(5));
+        assert!(!s.take_welcome_pending(5));
+    }
+
+    #[test]
+    fn welcome_pending_off_clears_flag() {
+        let s = store();
+        s.set_welcome_pending(5, true);
+        assert!(s.set_welcome_pending(5, false));
+        assert!(!s.take_welcome_pending(5));
+    }
+
+    #[test]
+    fn clearing_motd_resets_meta() {
+        let s = store();
+        s.set_text(Slot::Motd, Lang::Ru, "м");
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::Users,
+            expires_at: Some(9),
+        });
+        assert_eq!(s.motd_meta().expires_at, Some(9));
+        s.clear_text(Slot::Motd);
+        assert_eq!(s.motd_meta(), MotdMeta::default());
     }
 
     #[test]

@@ -45,6 +45,11 @@ pub enum EventKind {
     UserInviteRevoke,
     UserAssign,
     UserUnassign,
+    TextSet,
+    TextClear,
+    TextsImport,
+    TextBroadcast,
+    LangModeSet,
 }
 
 impl EventKind {
@@ -85,6 +90,11 @@ impl EventKind {
             EventKind::UserInviteRevoke => "user_invite_revoke",
             EventKind::UserAssign => "user_assign",
             EventKind::UserUnassign => "user_unassign",
+            EventKind::TextSet => "text_set",
+            EventKind::TextClear => "text_clear",
+            EventKind::TextsImport => "texts_import",
+            EventKind::TextBroadcast => "text_broadcast",
+            EventKind::LangModeSet => "lang_mode",
         }
     }
 }
@@ -197,5 +207,10 @@ mod tests {
         assert_eq!(EventKind::UserInviteRevoke.as_str(), "user_invite_revoke");
         assert_eq!(EventKind::UserAssign.as_str(), "user_assign");
         assert_eq!(EventKind::UserUnassign.as_str(), "user_unassign");
+        assert_eq!(EventKind::TextSet.as_str(), "text_set");
+        assert_eq!(EventKind::TextClear.as_str(), "text_clear");
+        assert_eq!(EventKind::TextsImport.as_str(), "texts_import");
+        assert_eq!(EventKind::TextBroadcast.as_str(), "text_broadcast");
+        assert_eq!(EventKind::LangModeSet.as_str(), "lang_mode");
     }
 }

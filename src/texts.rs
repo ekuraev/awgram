@@ -1,9 +1,10 @@
 //! Настраиваемые тексты бота: слоты, проверка разметки и подстановки.
-//! Чистый модуль: без Telegram и без хранилища.
+//! Без Telegram; к хранилищу обращаются только `render` и `active_motd`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{html_escape, Lang};
+use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Slot {
@@ -474,6 +475,108 @@ pub fn fill(slot: Slot, html: &str, v: &Vars) -> String {
     out
 }
 
+/// Кому показывать объявление.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Audience {
+    #[default]
+    All,
+    Users,
+    Admins,
+}
+
+impl Audience {
+    pub fn next(self) -> Audience {
+        match self {
+            Audience::All => Audience::Users,
+            Audience::Users => Audience::Admins,
+            Audience::Admins => Audience::All,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Audience::All => "all",
+            Audience::Users => "users",
+            Audience::Admins => "admins",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Audience> {
+        [Audience::All, Audience::Users, Audience::Admins]
+            .into_iter()
+            .find(|a| a.as_str() == s)
+    }
+}
+
+/// Параметры объявления: аудитория и срок (unix-время, `None` — бессрочно).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MotdMeta {
+    #[serde(default)]
+    pub audience: Audience,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// Название сервиса, пока владелец не задал своё.
+pub const DEFAULT_SERVICE: &str = "AmneziaWG";
+
+/// Текст слота на языке `want` с правилом пустого языка (хранится как есть).
+fn resolve(store: &Store, slot: Slot, want: Lang) -> Option<String> {
+    let ru = store.text(slot, Lang::Ru);
+    let en = store.text(slot, Lang::En);
+    pick(want, ru.as_deref(), en.as_deref()).map(|(t, _)| t.to_string())
+}
+
+/// Готовый к отправке HTML слота для человека с языком `lang` (с правилом пустого языка).
+pub fn render(
+    store: &Store,
+    slot: Slot,
+    lang: Lang,
+    name: Option<&str>,
+    limit: Option<i64>,
+    date: Option<&str>,
+) -> Option<String> {
+    let html = resolve(store, slot, lang)?;
+    // Простые слоты хранятся уже экранированными, а `fill` экранирует значения сам:
+    // разворачиваем, чтобы символы экранировались ровно один раз.
+    let service = resolve(store, Slot::ServiceName, lang)
+        .map(|s| unescape(&s))
+        .unwrap_or_else(|| DEFAULT_SERVICE.to_string());
+    let support = resolve(store, Slot::Support, lang)
+        .map(|s| unescape(&s))
+        .unwrap_or_default();
+    let vars = Vars {
+        service: &service,
+        support: &support,
+        name,
+        limit,
+        date,
+    };
+    Some(fill(slot, &html, &vars))
+}
+
+/// Объявление для зрителя: None, если не задано, истекло или не его аудитория.
+pub fn active_motd(
+    store: &Store,
+    lang: Lang,
+    is_user: bool,
+    is_admin: bool,
+    now: i64,
+) -> Option<String> {
+    let meta = store.motd_meta();
+    if meta.expires_at.is_some_and(|t| t <= now) {
+        return None;
+    }
+    let seen = match meta.audience {
+        Audience::All => is_user || is_admin,
+        Audience::Users => is_user,
+        Audience::Admins => is_admin,
+    };
+    if !seen {
+        return None;
+    }
+    render(store, Slot::Motd, lang, None, None, None)
+}
+
 /// Правило пустого языка: свой язык, иначе другой.
 pub fn pick<'a>(want: Lang, ru: Option<&'a str>, en: Option<&'a str>) -> Option<(&'a str, Lang)> {
     let (own, other) = match want {
@@ -488,6 +591,114 @@ pub fn pick<'a>(want: Lang, ru: Option<&'a str>, en: Option<&'a str>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Store;
+
+    fn store() -> Store {
+        Store::open_in_memory()
+    }
+
+    #[test]
+    fn render_uses_fallback_language_and_service_default() {
+        let s = store();
+        s.set_text(Slot::Help, Lang::Ru, "{service}: помощь");
+        assert_eq!(
+            render(&s, Slot::Help, Lang::En, None, None, None).as_deref(),
+            Some("AmneziaWG: помощь")
+        );
+        s.set_text(Slot::ServiceName, Lang::En, "Nord");
+        assert_eq!(
+            render(&s, Slot::Help, Lang::En, None, None, None).as_deref(),
+            Some("Nord: помощь")
+        );
+        assert_eq!(render(&s, Slot::Denied, Lang::Ru, None, None, None), None);
+    }
+
+    #[test]
+    fn render_shows_hidden_language_in_single_mode() {
+        let s = store();
+        s.set_text(Slot::Help, Lang::En, "help");
+        s.set_lang_mode(LangMode::Ru);
+        assert_eq!(
+            render(&s, Slot::Help, s.lang(1), None, None, None).as_deref(),
+            Some("help")
+        );
+    }
+
+    #[test]
+    fn render_escapes_plain_service_once() {
+        let s = store();
+        s.set_text(Slot::ServiceName, Lang::Ru, "A&amp;B");
+        s.set_text(Slot::Help, Lang::Ru, "{service}");
+        assert_eq!(
+            render(&s, Slot::Help, Lang::Ru, None, None, None).as_deref(),
+            Some("A&amp;B")
+        );
+    }
+
+    #[test]
+    fn render_plain_slots_return_stored_value() {
+        let s = store();
+        s.set_text(Slot::ServiceName, Lang::Ru, "A&amp;B");
+        s.set_text(Slot::Support, Lang::Ru, "@help &amp; {service}");
+        assert_eq!(
+            render(&s, Slot::ServiceName, Lang::Ru, None, None, None).as_deref(),
+            Some("A&amp;B")
+        );
+        assert_eq!(
+            render(&s, Slot::Support, Lang::Ru, None, None, None).as_deref(),
+            Some("@help &amp; A&amp;B")
+        );
+    }
+
+    #[test]
+    fn render_fills_support_name_limit_date() {
+        let s = store();
+        s.set_text(Slot::Support, Lang::Ru, "@sup");
+        s.set_text(Slot::Welcome, Lang::Ru, "{name} {limit} {date} {support}");
+        assert_eq!(
+            render(
+                &s,
+                Slot::Welcome,
+                Lang::Ru,
+                Some("a<b"),
+                Some(3),
+                Some("01.02")
+            )
+            .as_deref(),
+            Some("a&lt;b 3 01.02 @sup")
+        );
+    }
+
+    #[test]
+    fn active_motd_respects_audience_and_expiry() {
+        let s = store();
+        s.set_text(Slot::Motd, Lang::Ru, "м");
+        assert!(active_motd(&s, Lang::Ru, true, false, 100).is_some());
+        s.set_motd_meta(&MotdMeta {
+            audience: Audience::Admins,
+            expires_at: Some(200),
+        });
+        assert!(active_motd(&s, Lang::Ru, true, false, 100).is_none());
+        assert!(active_motd(&s, Lang::Ru, true, true, 100).is_some());
+        assert!(active_motd(&s, Lang::Ru, false, true, 200).is_none());
+    }
+
+    #[test]
+    fn active_motd_unset_is_none() {
+        let s = store();
+        assert!(active_motd(&s, Lang::Ru, true, true, 0).is_none());
+    }
+
+    #[test]
+    fn audience_cycle_and_parse() {
+        assert_eq!(Audience::All.next(), Audience::Users);
+        assert_eq!(Audience::Users.next(), Audience::Admins);
+        assert_eq!(Audience::Admins.next(), Audience::All);
+        for a in [Audience::All, Audience::Users, Audience::Admins] {
+            assert_eq!(Audience::parse(a.as_str()), Some(a));
+        }
+        assert_eq!(Audience::parse("x"), None);
+    }
 
     #[test]
     fn slot_keys_roundtrip() {
