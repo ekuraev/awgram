@@ -157,8 +157,9 @@ ran the restore sees the line «⏸ User deadlines are paused — check the
 separate message, and the «👥 Users» section shows a pause banner with the
 «▶️ Resume deadlines» button. Check the deadlines on the cards and press it — only
 then do warnings and deletion start again. If the pause could not be saved,
-the restore result says so explicitly: the deadlines then follow the
-snapshot's dates, so check the «Users» section right away. A snapshot made
+the restore result says so explicitly (the other owners get the same
+warning as a separate message): the deadlines then follow the snapshot's
+dates, so check the «Users» section right away. A snapshot made
 before the users feature gives an empty user list — that is expected.
 
 **Bulk reissue** («Regenerate all» by the owner) changes the keys of users'

@@ -36,7 +36,8 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   пользователей приостановлены — проверьте раздел «Пользователи».» в его
   результате, остальные владельцы получают её отдельным сообщением, а раздел
   «Пользователи» показывает баннер паузы с кнопкой «▶️ Возобновить сроки». Если паузу записать не
-  удалось, результат восстановления говорит об этом прямо.
+  удалось, результат восстановления говорит об этом прямо (остальным
+  владельцам — отдельным сообщением).
 - **Передача существующего конфига** пользователю («👤 Передать
   пользователю») и обратно («↩️ Забрать у пользователя»): имя не меняется,
   конфиг занимает место в лимите, передать можно и сверх лимита. Конфиг из
@@ -85,7 +86,7 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   «Users» section.» in its result, the other owners get it as a separate
   message, and the «Users» section shows a pause banner with the «▶️ Resume
   deadlines» button. If the pause could not be saved, the restore result says so
-  explicitly.
+  explicitly (the other owners get it as a separate message).
 - **Handing over an existing config** to a user («👤 Hand to a user») and
   taking it back («↩️ Take back from user»): the name stays, the config takes
   a slot in the limit, handing over above the limit is allowed. A config in
