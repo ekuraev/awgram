@@ -1785,6 +1785,7 @@ async fn message_handler(
             from.id.0 as i64,
             &from.full_name(),
             from.username.as_deref(),
+            Some(from.first_name.as_str()),
             token,
         )
         .await;
@@ -2978,6 +2979,10 @@ async fn message_handler(
                     .reply_markup(menu::language_select())
                     .await?;
             } else {
+                // Приветствие, не дошедшее раньше (человек ещё не открывал
+                // бота, когда его добавили), — перед домашним экраном.
+                let tg_name = msg.from.as_ref().map(|f| f.first_name.as_str());
+                users::send_welcome_if_pending(&bot, &settings, msg.chat.id, uid, tg_name).await;
                 match &role {
                     Role::GroupAdmin(groups) => match current_ga_group(&settings, uid, groups) {
                         Some(gid) => {
@@ -3195,19 +3200,21 @@ async fn finish_add(
             // создания шлём только включённые артефакты. Ручная повторная выдача
             // через карточку клиента (SendConf/SendQr/SendLink/SendAll) фильтр
             // игнорирует — это явный запрос конкретного файла.
-            if let Err(e) = render::send_client_files_filtered(
-                bot,
-                chat,
-                lang,
-                &res,
+            let (conf, qr, link) = (
                 settings.deliver_conf(),
                 settings.deliver_qr(),
                 settings.deliver_link(),
-            )
-            .await
-            {
-                tracing::error!(error = %e, "не удалось отправить файлы клиента");
-                notes.push(i18n::error_text(lang, &e));
+            );
+            match render::send_client_files_filtered(bot, chat, lang, &res, conf, qr, link).await {
+                // Инструкция к конфигу — только за реально ушедшими файлами.
+                Ok(()) if render::delivers_anything(&res, conf, qr, link) => {
+                    render::send_config_note_logged(bot, chat, settings, lang).await;
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "не удалось отправить файлы клиента");
+                    notes.push(i18n::error_text(lang, &e));
+                }
             }
         }
         // Гонка: клиент появился между проверкой exists() и add — скрипт молча
@@ -3566,10 +3573,14 @@ async fn finish_bulk(
             if settings.deliver_conf() && !res.created.is_empty() {
                 let conf_paths: Vec<String> =
                     res.created.iter().map(|c| c.conf_path.clone()).collect();
-                if let Err(e) = render::send_album(bot, chat, &conf_paths).await {
-                    tracing::error!(error = %e, "альбом .conf не отправлен");
-                    // Файлы созданы, но не доставлены — предупреждение в итоге.
-                    notes.push(i18n::error_text(lang, &e));
+                match render::send_album(bot, chat, &conf_paths).await {
+                    // Одна инструкция на всю пачку — после альбома.
+                    Ok(()) => render::send_config_note_logged(bot, chat, settings, lang).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "альбом .conf не отправлен");
+                        // Файлы созданы, но не доставлены — предупреждение в итоге.
+                        notes.push(i18n::error_text(lang, &e));
+                    }
                 }
             }
             // 6. Итог: «Создано N» (+ список пропущенных с причинами, если есть).
@@ -4222,7 +4233,10 @@ async fn callback_handler(
                 Ok(res) => {
                     settings.log_event(now_epoch(), EventKind::Regen, Some(&name), Some(uid), None);
                     let text = match render::send_client_files(&bot, chat, lang, &res).await {
-                        Ok(()) => i18n::done(lang),
+                        Ok(()) => {
+                            render::send_config_note_logged(&bot, chat, &settings, lang).await;
+                            i18n::done(lang)
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "не удалось отправить файлы после regen");
                             i18n::error_text(lang, &e)
@@ -4920,8 +4934,23 @@ async fn callback_handler(
                     apply_lang_choice(&settings, uid, l);
                 }
                 let l = settings.lang(uid);
+                // Язык известен — ждущее приветствие уходит отдельным
+                // сообщением. Экран выбора тогда убираем, чтобы домашний
+                // экран встал под приветствием, а не над ним.
+                let welcomed = users::send_welcome_if_pending(
+                    &bot,
+                    &settings,
+                    chat,
+                    uid,
+                    Some(q.from.first_name.as_str()),
+                )
+                .await;
+                if welcomed {
+                    let _ = bot.delete_message(chat, msg_id).await;
+                }
                 if role == Role::User {
-                    users::show_my_configs(&bot, chat, Some(msg_id), l, &settings, uid).await;
+                    let at = (!welcomed).then_some(msg_id);
+                    users::show_my_configs(&bot, chat, at, l, &settings, uid).await;
                 } else {
                     edit_or_send(
                         &bot,

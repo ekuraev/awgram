@@ -3,7 +3,8 @@ use teloxide::types::{ChatId, InputFile, InputMedia, InputMediaDocument, ParseMo
 
 use crate::error::{Error, Result};
 use crate::i18n::{self, html_escape, Lang};
-use crate::store::{EventRow, TrafficSummary};
+use crate::store::{EventRow, Store, TrafficSummary};
+use crate::texts::{self, Slot};
 use crate::vpn::model::{format_expiry, format_handshake, human_bytes, AddResult, Client, Expiry};
 
 /// Символ «пустого» шрифта Braille: невидим, но занимает ширину, и Telegram
@@ -242,6 +243,37 @@ pub async fn send_client_files_filtered(
             .map_err(|e| Error::Telegram(e.to_string()))?;
     }
     Ok(())
+}
+
+/// Уйдёт ли после создания хоть что-то при этих тумблерах: QR и ссылка
+/// условны (qrencode может отсутствовать), `.conf` есть всегда.
+pub fn delivers_anything(res: &AddResult, conf: bool, qr: bool, link: bool) -> bool {
+    conf || (qr && std::path::Path::new(&res.qr_path).exists()) || (link && !res.uri.is_empty())
+}
+
+/// Готовая инструкция к конфигу; `None` — слот не задан.
+pub fn config_note_text(store: &Store, lang: Lang) -> Option<String> {
+    texts::render(store, Slot::ConfigNote, lang, None, None, None)
+}
+
+/// Инструкция к конфигу отдельным сообщением; no-op, если слот не задан.
+pub async fn send_config_note(bot: &Bot, chat: ChatId, store: &Store, lang: Lang) -> Result<()> {
+    let Some(text) = config_note_text(store, lang) else {
+        return Ok(());
+    };
+    bot.send_message(chat, text)
+        .parse_mode(ParseMode::Html)
+        .await
+        .map_err(|e| Error::Telegram(e.to_string()))?;
+    Ok(())
+}
+
+/// Инструкция после автоматической выдачи; её сбой только логируется —
+/// операция при этом уже удалась.
+pub async fn send_config_note_logged(bot: &Bot, chat: ChatId, store: &Store, lang: Lang) {
+    if let Err(e) = send_config_note(bot, chat, store, lang).await {
+        tracing::error!(error = %e, "не удалось отправить инструкцию к конфигу");
+    }
 }
 
 #[cfg(test)]
@@ -574,6 +606,45 @@ mod tests {
     fn pad_width_spacer_is_html_safe() {
         let out = pad_width("x");
         assert!(!out[1..].contains(['<', '>', '&']));
+    }
+
+    #[test]
+    fn config_note_absent_when_unset() {
+        use crate::texts::Slot;
+        let s = crate::store::Store::open_in_memory();
+        assert_eq!(config_note_text(&s, Lang::Ru), None);
+        assert!(s.set_text(Slot::Support, Lang::Ru, "@help"));
+        assert!(s.set_text(Slot::ConfigNote, Lang::Ru, "Вопросы — {support}"));
+        assert_eq!(
+            config_note_text(&s, Lang::Ru).as_deref(),
+            Some("Вопросы — @help")
+        );
+    }
+
+    #[test]
+    fn delivers_anything_follows_toggles_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let qr = dir.path().join("a.png");
+        let mut res = AddResult {
+            name: "a".into(),
+            conf_path: "/nope/a.conf".into(),
+            qr_path: qr.to_string_lossy().into_owned(),
+            uri: String::new(),
+            allowed_ips: None,
+        };
+        assert!(delivers_anything(&res, true, false, false));
+        assert!(
+            !delivers_anything(&res, false, false, false),
+            "всё выключено"
+        );
+        assert!(
+            !delivers_anything(&res, false, true, true),
+            "QR и ссылки нет"
+        );
+        std::fs::write(&qr, b"png").unwrap();
+        assert!(delivers_anything(&res, false, true, false));
+        res.uri = "vpn://x".into();
+        assert!(delivers_anything(&res, false, false, true));
     }
 
     #[test]

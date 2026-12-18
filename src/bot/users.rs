@@ -378,8 +378,9 @@ pub async fn issue_config(
     }
 }
 
-/// Файлы конфига — теми способами, что включены в настройках доставки.
-/// Ошибка — уже готовый текст для итоговой строки.
+/// Файлы конфига — теми способами, что включены в настройках доставки,
+/// следом инструкция к конфигу (если задана). Ошибка — уже готовый текст
+/// для итоговой строки.
 async fn send_files(
     bot: &Bot,
     chat: ChatId,
@@ -387,20 +388,22 @@ async fn send_files(
     store: &Store,
     res: &AddResult,
 ) -> Result<(), String> {
-    render::send_client_files_filtered(
-        bot,
-        chat,
-        lang,
-        res,
+    let (conf, qr, link) = (
         store.deliver_conf(),
         store.deliver_qr(),
         store.deliver_link(),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "не удалось отправить файлы конфига пользователя");
-        i18n::error_text(lang, &e)
-    })
+    );
+    render::send_client_files_filtered(bot, chat, lang, res, conf, qr, link)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "не удалось отправить файлы конфига пользователя");
+            i18n::error_text(lang, &e)
+        })?;
+    // Инструкция — только если что-то действительно ушло.
+    if render::delivers_anything(res, conf, qr, link) {
+        render::send_config_note_logged(bot, chat, store, lang).await;
+    }
+    Ok(())
 }
 
 /// Карточка своего конфига: дата создания из реестра, последнее подключение
@@ -902,7 +905,7 @@ pub struct PickOutcome {
 
 /// Владельцы пропускаются, уже существующие не трогаются, остальные
 /// создаются с лимитом по умолчанию и без срока (событие `UserAdd` на
-/// каждого).
+/// каждого) и ждут приветствия (`welcome_pending`).
 pub fn apply_picked(
     store: &Store,
     admin_ids: &[i64],
@@ -925,6 +928,7 @@ pub fn apply_picked(
                     Some(by),
                     Some(&format!("user={id} via=pick")),
                 );
+                store.set_welcome_pending(*id, true);
                 out.added.push(u);
             }
             UserAdd::Exists(u) => out.existed.push(u),
@@ -1048,14 +1052,30 @@ pub async fn finish_pick(
 
     let mut not_started = Vec::new();
     for u in &out.added {
-        let ulang = store.lang(u.user_id);
         let to = ChatId(u.user_id);
-        match bot.send_message(to, i18n::user_welcome(ulang)).await {
-            Ok(_) => show_my_configs(bot, to, None, ulang, store, u.user_id).await,
-            Err(e) => {
-                tracing::info!(error = %e, user_id = u.user_id, "новичку не написать — бот ещё не открыт");
-                not_started.push(i18n::user_label(u));
+        let first_name = shared
+            .users
+            .iter()
+            .find(|s| s.user_id.0 as i64 == u.user_id)
+            .and_then(|s| s.first_name.as_deref());
+        let reached = if store.has_lang(u.user_id) {
+            let sent = send_welcome_if_pending(bot, store, to, u.user_id, first_name).await;
+            if sent {
+                show_my_configs(bot, to, None, store.lang(u.user_id), store, u.user_id).await;
             }
+            sent
+        } else {
+            // Языка ещё нет: сначала выбор, приветствие уйдёт после него
+            // (`Action::Lang`). Удачная отправка заодно показывает, что бот
+            // человеку уже открыт.
+            bot.send_message(to, i18n::choose_language(store.lang_mode()))
+                .reply_markup(menu::language_select())
+                .await
+                .inspect_err(|e| tracing::info!(error = %e, user_id = u.user_id, "новичку не написать — бот ещё не открыт"))
+                .is_ok()
+        };
+        if !reached {
+            not_started.push(i18n::user_label(u));
         }
     }
     let bot_name = if not_started.is_empty() {
@@ -1146,8 +1166,9 @@ pub async fn revoke_invites(
 }
 
 /// Домашний экран пользователя после входа по ссылке; без выбранного
-/// языка — сначала выбор языка (после него пользователь попадёт сюда же).
-async fn user_home(bot: &Bot, chat: ChatId, store: &Store, uid: i64, welcome: bool) {
+/// языка — сначала выбор языка (после него `Action::Lang` пришлёт
+/// ждущее приветствие и «Мои конфиги»).
+async fn user_home(bot: &Bot, chat: ChatId, store: &Store, uid: i64, tg_name: Option<&str>) {
     if !store.has_lang(uid) {
         let _ = bot
             .send_message(chat, i18n::choose_language(store.lang_mode()))
@@ -1155,9 +1176,101 @@ async fn user_home(bot: &Bot, chat: ChatId, store: &Store, uid: i64, welcome: bo
             .await;
         return;
     }
+    send_welcome_if_pending(bot, store, chat, uid, tg_name).await;
+    show_my_configs(bot, chat, None, store.lang(uid), store, uid).await;
+}
+
+/// Текст приветствия: свой слот с подстановками или системный user_welcome.
+pub fn welcome_text(
+    store: &Store,
+    lang: Lang,
+    tg_name: Option<&str>,
+    user: &UserRow,
+    default_limit: i64,
+) -> String {
+    let name = tg_name
+        .map(str::to_string)
+        .unwrap_or_else(|| i18n::user_label(user));
+    let limit = user.max_configs.unwrap_or(default_limit);
+    let date = user
+        .expires_at
+        .map_or_else(|| i18n::no_end_date(lang), i18n::fmt_date);
+    texts::render(
+        store,
+        Slot::Welcome,
+        lang,
+        Some(&name),
+        Some(limit),
+        Some(&date),
+    )
+    .unwrap_or_else(|| i18n::user_welcome(lang))
+}
+
+/// Итог отправки приветствия: не дошло — признак ожидания возвращается
+/// (его уже сняли при чтении). Возвращает `sent`.
+fn settle_welcome(store: &Store, uid: i64, sent: bool) -> bool {
+    if !sent {
+        store.set_welcome_pending(uid, true);
+    }
+    sent
+}
+
+/// Шлёт приветствие отдельным сообщением и снимает признак ожидания.
+/// true — приветствие ждало и дошло.
+pub async fn send_welcome_if_pending(
+    bot: &Bot,
+    store: &Store,
+    chat: ChatId,
+    uid: i64,
+    tg_name: Option<&str>,
+) -> bool {
+    if !store.take_welcome_pending(uid) {
+        return false;
+    }
+    // Строки в users уже нет — приветствовать некого, признак просто снят.
+    let Some(user) = store.user(uid) else {
+        return false;
+    };
     let lang = store.lang(uid);
-    let note = welcome.then(|| i18n::user_welcome(lang));
-    render_my(bot, chat, None, lang, store, uid, note).await;
+    let text = welcome_text(store, lang, tg_name, &user, store.user_max_default());
+    let sent = bot
+        .send_message(chat, text)
+        .parse_mode(ParseMode::Html)
+        .await
+        .inspect_err(|e| tracing::info!(error = %e, user_id = uid, "приветствие не отправлено — ждёт дальше"))
+        .is_ok();
+    settle_welcome(store, uid, sent)
+}
+
+/// Применяет приглашение: события и, для нового пользователя, признак
+/// ожидания приветствия. Без Telegram.
+pub fn accept_invite(
+    store: &Store,
+    token: &str,
+    uid: i64,
+    name: &str,
+    username: Option<&str>,
+    now: i64,
+) -> UserInviteUse {
+    let res = store.use_user_invite(token, uid, name, username, now);
+    if let UserInviteUse::Joined(_) = &res {
+        store.log_event(
+            now,
+            EventKind::UserInviteUse,
+            None,
+            Some(uid),
+            Some(&format!("user={uid}")),
+        );
+        store.log_event(
+            now,
+            EventKind::UserAdd,
+            None,
+            Some(uid),
+            Some(&format!("user={uid} via=invite")),
+        );
+        store.set_welcome_pending(uid, true);
+    }
+    res
 }
 
 /// `/start usr_<token>` — до роль-гейта. Владельцу ссылка не нужна (токен не
@@ -1172,6 +1285,7 @@ pub async fn join_by_invite(
     uid: i64,
     name: &str,
     username: Option<&str>,
+    tg_name: Option<&str>,
     token: &str,
 ) {
     let lang = store.lang(uid);
@@ -1184,23 +1298,9 @@ pub async fn join_by_invite(
             .await;
         return;
     }
-    match store.use_user_invite(token, uid, name, username, now_epoch()) {
+    match accept_invite(store, token, uid, name, username, now_epoch()) {
         UserInviteUse::Joined(u) => {
-            store.log_event(
-                now_epoch(),
-                EventKind::UserInviteUse,
-                None,
-                Some(uid),
-                Some(&format!("user={uid}")),
-            );
-            store.log_event(
-                now_epoch(),
-                EventKind::UserAdd,
-                None,
-                Some(uid),
-                Some(&format!("user={uid} via=invite")),
-            );
-            user_home(bot, chat, store, uid, true).await;
+            user_home(bot, chat, store, uid, tg_name).await;
             let label = i18n::user_label(&u);
             for owner in admin_ids {
                 let olang = store.lang(*owner);
@@ -1211,7 +1311,7 @@ pub async fn join_by_invite(
                     .await;
             }
         }
-        UserInviteUse::AlreadyUser(_) => user_home(bot, chat, store, uid, false).await,
+        UserInviteUse::AlreadyUser(_) => user_home(bot, chat, store, uid, tg_name).await,
         UserInviteUse::Invalid => {
             let _ = bot.send_message(chat, i18n::invite_invalid(lang)).await;
         }
@@ -1618,6 +1718,106 @@ esac
         assert!(again.added.is_empty());
         assert_eq!(again.existed.len(), 3);
         assert_eq!(user_adds(), 2);
+    }
+
+    #[test]
+    fn welcome_text_default_when_slot_unset() {
+        let s = Store::open_in_memory();
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, Some("Bob"), &user(None), 2),
+            i18n::user_welcome(Lang::Ru)
+        );
+    }
+
+    #[test]
+    fn welcome_text_fills_placeholders() {
+        let s = Store::open_in_memory();
+        assert!(s.set_text(
+            Slot::Welcome,
+            Lang::Ru,
+            "Привет, {name}! Лимит {limit}, до {date}. {service}"
+        ));
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, Some("<Bob>"), &user(None), 2),
+            "Привет, &lt;Bob&gt;! Лимит 2, до бессрочно. AmneziaWG"
+        );
+        // свой лимит и срок пользователя важнее значений по умолчанию
+        let mut u = user(Some(100));
+        u.max_configs = Some(5);
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, Some("Bob"), &u, 2),
+            format!(
+                "Привет, Bob! Лимит 5, до {}. AmneziaWG",
+                i18n::fmt_date(100)
+            )
+        );
+    }
+
+    #[test]
+    fn welcome_text_uses_label_without_tg_name() {
+        let s = Store::open_in_memory();
+        assert!(s.set_text(Slot::Welcome, Lang::Ru, "Привет, {name}!"));
+        let u = user(None);
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, None, &u, 2),
+            format!("Привет, {}!", i18n::user_label(&u))
+        );
+        let mut nameless = user(None);
+        nameless.name = String::new();
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, None, &nameless, 2),
+            "Привет, ID 42!"
+        );
+    }
+
+    #[test]
+    fn invite_sets_welcome_pending_once() {
+        let s = Store::open_in_memory();
+        let t = s.create_user_invite(1, 100).expect("ссылка");
+        assert!(matches!(
+            accept_invite(&s, &t, 42, "Ann", None, 100),
+            UserInviteUse::Joined(_)
+        ));
+        assert!(s.take_welcome_pending(42), "новичок ждёт приветствия");
+        // повторный вход уже существующего пользователя признак не ставит
+        let t2 = s.create_user_invite(1, 100).expect("ссылка");
+        assert!(matches!(
+            accept_invite(&s, &t2, 42, "Ann", None, 100),
+            UserInviteUse::AlreadyUser(_)
+        ));
+        assert!(!s.take_welcome_pending(42));
+        // негодная ссылка — тоже нет
+        assert!(matches!(
+            accept_invite(&s, "nope", 43, "Ben", None, 100),
+            UserInviteUse::Invalid
+        ));
+        assert!(!s.take_welcome_pending(43));
+    }
+
+    #[test]
+    fn pick_sets_welcome_pending_only_for_added() {
+        let s = Store::open_in_memory();
+        s.add_user(10, "Old", None, 1, 5);
+        let picked = vec![
+            (1, "Owner".to_string(), None),
+            (10, "Old".to_string(), None),
+            (11, "Ann".to_string(), None),
+        ];
+        apply_picked(&s, &[1], &picked, 1, 100);
+        assert!(s.take_welcome_pending(11));
+        assert!(!s.take_welcome_pending(10), "уже был пользователем");
+        assert!(!s.take_welcome_pending(1), "владелец");
+    }
+
+    #[test]
+    fn failed_welcome_send_keeps_pending() {
+        let s = Store::open_in_memory();
+        assert!(s.set_welcome_pending(42, true));
+        assert!(s.take_welcome_pending(42));
+        assert!(!settle_welcome(&s, 42, false));
+        assert!(s.take_welcome_pending(42), "не дошло — ждёт дальше");
+        assert!(settle_welcome(&s, 42, true));
+        assert!(!s.take_welcome_pending(42), "дошло — признак снят");
     }
 
     #[test]
