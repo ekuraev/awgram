@@ -74,6 +74,44 @@ tangible on budget VPS hosts.
 - 📏 **Quotas**: per-group client limit — applies to group admins (the
   owner is unlimited).
 
+### Users
+
+A third role after the owner and the group admin: a person who issues
+configs for themselves without asking the owner. The «👥 Users» section is
+owner-only; users are not tied to groups, and group admins do not see their
+configs.
+
+- 🔑 **What a user can do**: in «My configs», issue a config (by a label such
+  as `phone`; the bot prepends a short per-user prefix — `k7q-phone`),
+  reissue it (new keys, the old file stops working) and delete it. They
+  never see other people's configs or the owner's screens. A group admin can
+  also be a user — then «🔑 My configs» appears in their menu.
+- ➕ **Two ways to add**: «➕ Add» — pick people from Telegram (up to 10 at a
+  time), or «🔗 Invite link» — a one-time link valid for 24 hours; «Revoke
+  all links» cancels the ones issued. A new user only has to press Start; if
+  Telegram does not let the bot write first, it tells the owner to ask the
+  person to open the bot.
+- 🔢 **Config limit**: 0 to 50 per user (0 means issuing is forbidden). The
+  default is 2 and is changed on the Settings screen; a personal limit is
+  set with «🔢 Limit» on the user card or reset to «Default». A deleted
+  config frees its slot at once, including one deleted by the owner.
+  Lowering the limit deletes nothing — it only blocks new configs.
+- ⏳ **Access deadline**: «⏳ Deadline» — `+30 days`, `+90 days`, `+1 year`,
+  a custom value or «♾ No end date». The bot keeps the deadline: it warns the
+  user and the owners 3 days and 1 day ahead, and at expiry deletes the
+  user's configs (the user stays in the list marked ⛔). After an extension
+  the user issues configs again. Details, and what happens while the bot is
+  stopped, are in [docs/operations.en.md](docs/operations.en.md#users-access-deadlines-and-restore).
+- 👤 **Handing over an existing config**: on the client card, «👤 Hand to a
+  user» and back with «↩️ Take back from user». The name stays as is, the
+  config takes a slot in the limit (handing over above the limit is
+  allowed). A config in a group and a config for an expired user cannot be
+  handed over. The file is not sent on hand-over; the user can get a new one
+  by reissuing.
+- 🏷 **Marks for the owner**: users' configs are marked 👤 in the common
+  list, and the card shows who owns the config. The bulk «Regenerate all»
+  changes keys of users' configs too — they reissue those themselves.
+
 ### Server
 
 - 🩺 **Check**: card with service, interface, port, module, clients and
@@ -84,15 +122,16 @@ tangible on budget VPS hosts.
 - 🔁 **Restart service** and 🛠 **kernel module repair** (DKMS rebuild).
 - 💾 **Backups**: scheduled with rotation and reports, comments and
   pinning, restore AmneziaWG and, optionally, the bot's own database
-  (groups, stats), backup download as a file. Hardened-mode caveats and
+  (groups, users, stats), backup download as a file. Hardened-mode caveats and
   manual restore are covered in [docs/operations.en.md](docs/operations.en.md).
 
 ### Settings & security
 
 - ⚙️ **Settings**: RU/EN language (per admin), default PSK, client name
-  ID prefix; everything survives restarts (persistent state).
-- 🔒 **Security**: access restricted to owners from `admin_ids` and the
-  group admins they appoint, shell-free manage-script invocation, secrets
+  ID prefix, default config limit for users; everything survives restarts (persistent state).
+- 🔒 **Security**: access restricted to owners from `admin_ids`, the
+  group admins they appoint and the users they add (who see only their own
+  configs), shell-free manage-script invocation, secrets
   never reach the logs, hardened mode (dedicated user + sudoers).
 - 🧦 **Proxy to Telegram**: a priority list of `socks5`/`socks5h`/`http`/
   `https` proxies in `telegram_proxies` with automatic failover — for
@@ -152,8 +191,8 @@ or with `--purge`. What exactly is removed and what is kept — in
 webhook) living on the same VPS as the VPN. It never touches the AmneziaWG
 configuration directly — it invokes the standard `manage_amneziawg.sh`
 script (shell-free, with `--json`) and renders the result as an inline
-Telegram menu. Access is restricted to owners from `admin_ids` and the
-group admins they appoint; the token and `.conf`/QR contents never reach
+Telegram menu. Access is restricted to owners from `admin_ids`, the
+group admins they appoint and the users they add; the token and `.conf`/QR contents never reach
 the logs.
 
 ## AmneziaWG installer compatibility

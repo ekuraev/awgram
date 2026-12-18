@@ -3,7 +3,7 @@
 [Русская версия](operations.md)
 
 Operator notes that did not fit the README: update channels, hardened-mode
-caveats (backups and client files), manual restore without the bot, and
+caveats (backups and client files), manual restore without the bot, user deadlines, and
 uninstall.
 
 ## Update channels
@@ -129,6 +129,43 @@ tar -xzf awgram_backup_<ts>.tar.gz awg/ \
 
 The bot's database (`awgram.db` inside the bundle) is not touched by this
 restore — put it back manually while the `awgram` service is stopped.
+
+## Users: access deadlines and restore
+
+The bot itself keeps a user's access deadline, not the installer: the date
+lives in the bot's database and a background task checks it once a minute.
+3 days and 1 day before the end the bot warns the user and the owners, and
+at expiry it deletes the user's configs (`manage remove`) and reports it. If
+the deadline is set shorter than a day, a single warning is sent. While the
+bot is stopped nothing happens: warnings and deletion run after it starts.
+A config that could not be deleted is retried on the next tick. While the
+deadline is expired, configs of the user that reappear (for example after an
+installer restore or a manual `add`) are deleted the same way, without
+repeated messages. The AmneziaWG installer knows nothing about this
+deadline; its own client expiries are not used.
+
+**Restoring the bot's database and deadlines.** Restoring the bot's DB rolls
+it back to the snapshot, and the users' deadlines go with it. Extensions made
+after the snapshot would be lost, and the bot would irreversibly delete the
+configs of the "newly expired". So a restore that includes the bot's DB
+pauses deadlines: the task neither warns nor deletes, and issuing configs
+stays closed for expired users. The pause is in effect during the restore
+itself, not only after it. If the snapshot contains users, the owners get a
+«Deadlines are paused» message and a «▶️ Resume deadlines» button appears in
+the «👥 Users» section. Check the deadlines on the cards and press it — only
+then do warnings and deletion start again. If the pause could not be saved,
+the restore result says so explicitly: the deadlines then follow the
+snapshot's dates, so check the «Users» section right away. A snapshot made
+before the users feature gives an empty user list — that is expected.
+
+**Bulk reissue** («Regenerate all» by the owner) changes the keys of users'
+configs too. The bot warns about it in the confirmation; afterwards users
+have to reissue their own configs in «My configs» (their old files stopped
+working).
+
+**Upgrading.** No changes to `config.toml` or `install.sh` are required. The
+bot's DB schema migrates itself (v3 → v4) on the first start of the new
+version.
 
 ## Uninstall
 
