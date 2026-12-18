@@ -5,7 +5,7 @@
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, KeyboardRemove, MessageId, ParseMode, UsersShared};
 
-use crate::bot::handlers::{edit_or_send, now_epoch, progress, service_name};
+use crate::bot::handlers::{edit_or_send, help_available, now_epoch, progress, service_name};
 use crate::bot::{menu, render};
 use crate::error::Error;
 use crate::i18n::{self, Lang};
@@ -160,7 +160,9 @@ pub(super) async fn delete_locked(
 
 /// Чистая сборка текста «Моих конфигов»: строка названия сервиса (если задано)
 /// сверху, затем заголовок, срок доступа и, при исчерпанном лимите, пометка.
+/// `motd` — готовое объявление, абзацем под заголовком.
 /// Новые блоки экрана добавляются сюда.
+#[allow(clippy::too_many_arguments)]
 fn my_screen_text(
     lang: Lang,
     service: Option<&str>,
@@ -169,12 +171,18 @@ fn my_screen_text(
     expires_at: Option<i64>,
     full: bool,
     support: Option<&str>,
+    motd: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
     if let Some(s) = service {
         lines.push(i18n::service_line(s));
     }
     lines.push(i18n::my_configs_title(lang, used, limit));
+    if let Some(m) = motd {
+        lines.push(String::new());
+        lines.push(i18n::motd_block(m));
+        lines.push(String::new());
+    }
     lines.push(i18n::my_access_line(lang, expires_at));
     if full {
         lines.push(String::new());
@@ -221,6 +229,7 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
         return expired();
     }
     let service = service_name(store, lang);
+    let motd = texts::active_motd(store, lang, true, ga, now);
     let text = my_screen_text(
         lang,
         service.as_deref(),
@@ -229,10 +238,20 @@ fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKe
         u.expires_at,
         gate == IssueGate::Full,
         support.as_deref(),
+        motd.as_deref(),
     );
+    // «Помощь» админу — в его главном меню, не здесь.
+    let help = !ga && help_available(store, lang);
     (
         text,
-        menu::my_configs_menu(lang, &names, gate == IssueGate::Ok, ga, store.lang_mode()),
+        menu::my_configs_menu(
+            lang,
+            &names,
+            gate == IssueGate::Ok,
+            ga,
+            store.lang_mode(),
+            help,
+        ),
     )
 }
 
@@ -1321,10 +1340,56 @@ pub async fn join_by_invite(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn my_screen_shows_motd_under_title() {
+        use crate::texts::{Audience, MotdMeta, Slot};
+        let store = Store::open_in_memory();
+        store.add_user(5, "Ann", None, 1, 10);
+        assert!(store.set_text(Slot::Motd, Lang::Ru, "Работы"));
+        let (text, _) = my_screen(Lang::Ru, &store, 5, 200);
+        let title = i18n::my_configs_title(Lang::Ru, 0, store.user_limit(&store.user(5).unwrap()));
+        assert!(text.contains(&format!("{title}\n\n📢 Работы")), "{text}");
+        // аудитория «админы», а зритель — не админ
+        store.set_motd_meta(&MotdMeta {
+            audience: Audience::Admins,
+            expires_at: None,
+        });
+        let (text, _) = my_screen(Lang::Ru, &store, 5, 200);
+        assert!(!text.contains("📢"), "{text}");
+    }
+    #[test]
+    fn expired_motd_not_shown() {
+        use crate::texts::{Audience, MotdMeta, Slot};
+        let store = Store::open_in_memory();
+        store.add_user(5, "Ann", None, 1, 10);
+        assert!(store.set_text(Slot::Motd, Lang::Ru, "Работы"));
+        store.set_motd_meta(&MotdMeta {
+            audience: Audience::All,
+            expires_at: Some(200),
+        });
+        let (text, _) = my_screen(Lang::Ru, &store, 5, 200);
+        assert!(!text.contains("📢"), "{text}");
+        let (text, _) = my_screen(Lang::Ru, &store, 5, 199);
+        assert!(text.contains("📢 Работы"), "{text}");
+    }
+    #[test]
+    fn my_screen_hides_help_for_group_admin() {
+        use crate::texts::Slot;
+        let store = Store::open_in_memory();
+        store.add_user(5, "Ann", None, 1, 10);
+        let g = store.create_group("a", 0).unwrap();
+        store.add_group_admin(g, 5, 1, 0);
+        assert!(store.set_text(Slot::Support, Lang::Ru, "@h"));
+        let (_, kb) = my_screen(Lang::Ru, &store, 5, 200);
+        assert!(!format!("{kb:?}").contains("\"help\""));
+        store.add_user(6, "Bob", None, 1, 10);
+        let (_, kb) = my_screen(Lang::Ru, &store, 6, 200);
+        assert!(format!("{kb:?}").contains("\"help\""));
+    }
+    #[test]
     fn my_screen_text_uses_support_in_limit_line() {
-        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, Some("@help"));
+        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, Some("@help"), None);
         assert!(t.contains("@help") && !t.contains("администратор"), "{t}");
-        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None);
+        let t = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None, None);
         assert!(t.contains("администратор"), "{t}");
     }
     #[test]
@@ -1347,18 +1412,18 @@ mod tests {
     }
     #[test]
     fn my_screen_text_has_service_line_only_when_set() {
-        let plain = my_screen_text(Lang::Ru, None, 1, 3, Some(100), false, None);
+        let plain = my_screen_text(Lang::Ru, None, 1, 3, Some(100), false, None, None);
         assert!(
             plain.starts_with("🔑"),
             "без названия первая строка — заголовок: {plain}"
         );
-        let named = my_screen_text(Lang::Ru, Some("Nord"), 1, 3, Some(100), false, None);
+        let named = my_screen_text(Lang::Ru, Some("Nord"), 1, 3, Some(100), false, None, None);
         let mut it = named.lines();
         assert_eq!(it.next(), Some("<b>Nord</b>"));
         assert!(it.next().unwrap().starts_with("🔑"));
         assert!(!plain.contains("Nord"));
         assert_eq!(named.lines().skip(1).collect::<Vec<_>>().join("\n"), plain);
-        let full = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None);
+        let full = my_screen_text(Lang::Ru, None, 3, 3, Some(100), true, None, None);
         assert!(full.contains(&i18n::my_limit_reached(Lang::Ru, None)));
     }
 

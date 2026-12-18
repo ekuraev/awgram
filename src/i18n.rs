@@ -3121,6 +3121,30 @@ pub fn btn_my_configs(lang: Lang) -> String {
     }
     .to_string()
 }
+pub fn btn_help(lang: Lang) -> String {
+    pick(lang, "❓ Помощь", "❓ Help")
+}
+/// Абзац объявления; `text` — уже готовый (экранированный) HTML.
+pub fn motd_block(text: &str) -> String {
+    format!("📢 {text}")
+}
+/// Заголовок экрана с объявлением отдельным абзацем под ним.
+pub fn with_motd(title: String, motd: Option<&str>) -> String {
+    match motd {
+        Some(m) => format!("{title}\n\n{}", motd_block(m)),
+        None => title,
+    }
+}
+/// Экран помощи: свой текст владельца, затем строка поддержки. Оба уже
+/// готовый HTML; незаданный блок пропускается.
+pub fn help_screen(lang: Lang, help: Option<&str>, support: Option<&str>) -> String {
+    let support = support.map(|s| pick(lang, &format!("Поддержка: {s}"), &format!("Support: {s}")));
+    [help.map(str::to_string), support]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 pub fn btn_my_issue(lang: Lang) -> String {
     match lang {
         Lang::Ru => "➕ Выпустить конфиг",
@@ -3923,6 +3947,24 @@ mod tests {
             user_expired_user(Lang::En, 0, None, None),
             "⛔ Your access has expired. Contact the administrator to extend it."
         );
+    }
+    #[test]
+    fn motd_and_help_strings() {
+        assert_eq!(motd_block("Работы"), "📢 Работы");
+        for l in [Lang::Ru, Lang::En] {
+            assert!(!btn_help(l).is_empty());
+            assert!(!help_screen(l, None, Some("@h")).is_empty());
+        }
+        assert!(help_screen(Lang::Ru, Some("Правила"), Some("@h")).starts_with("Правила"));
+        assert!(help_screen(Lang::Ru, None, Some("@h")).contains("@h"));
+        let both = help_screen(Lang::En, Some("Rules"), Some("@h"));
+        assert!(
+            both.starts_with("Rules\n\n") && both.contains("@h"),
+            "{both}"
+        );
+        assert_eq!(help_screen(Lang::En, Some("Rules"), None), "Rules");
+        assert_eq!(with_motd("T".into(), Some("X")), "T\n\n📢 X");
+        assert_eq!(with_motd("T".into(), None), "T");
     }
     #[test]
     fn menu_title_default_and_custom() {

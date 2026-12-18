@@ -376,7 +376,8 @@ pub fn group_select_menu(lang: Lang, groups: &[crate::store::GroupRow]) -> Inlin
 
 /// Меню группового админа: список/добавить/статистика группы; смена группы —
 /// только если групп несколько; «Мои конфиги» — если он ещё и пользователь.
-pub fn ga_main_menu(lang: Lang, multi: bool, is_user: bool) -> InlineKeyboardMarkup {
+/// `help` — кнопка «Помощь» (задан слот `help` или `support`).
+pub fn ga_main_menu(lang: Lang, multi: bool, is_user: bool, help: bool) -> InlineKeyboardMarkup {
     let mut rows = vec![
         vec![cb(&i18n::btn_clients(lang), "list")],
         vec![cb(&i18n::btn_add(lang), "add")],
@@ -388,7 +389,16 @@ pub fn ga_main_menu(lang: Lang, multi: bool, is_user: bool) -> InlineKeyboardMar
     if is_user {
         rows.push(vec![cb(&i18n::btn_my_configs(lang), "my")]);
     }
+    if help {
+        rows.push(vec![cb(&i18n::btn_help(lang), "help")]);
+    }
     InlineKeyboardMarkup::new(rows)
+}
+
+/// Экран помощи: одна кнопка «Назад» на домашний экран зрителя (`menu`
+/// сама выбирает «Мои конфиги» или меню группового админа).
+pub fn help_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_back(lang), "menu")]])
 }
 
 /// Клавиатура-«домой» пользователя для мест, где нужна просто клавиатура:
@@ -399,13 +409,15 @@ pub fn user_home_menu(lang: Lang) -> InlineKeyboardMarkup {
 
 /// Экран «Мои конфиги»: по кнопке на конфиг, «Выпустить» — только когда
 /// выпуск разрешён, выбор языка; «Назад» в меню — групповому админу (`ga`),
-/// у пользователя этот экран и есть домашний.
+/// у пользователя этот экран и есть домашний. `help` — кнопка «Помощь»; вызывающий
+/// даёт её только пользователю без прав админа (админу она в его меню).
 pub fn my_configs_menu(
     lang: Lang,
     names: &[String],
     can_issue: bool,
     ga: bool,
     mode: LangMode,
+    help: bool,
 ) -> InlineKeyboardMarkup {
     let mut rows: Vec<Vec<InlineKeyboardButton>> = names
         .iter()
@@ -417,6 +429,9 @@ pub fn my_configs_menu(
     // В принудительном режиме язык один на всех — кнопки выбора нет.
     if mode.forced().is_none() {
         rows.push(vec![cb(&i18n::btn_language(lang), "lang:pick")]);
+    }
+    if help {
+        rows.push(vec![cb(&i18n::btn_help(lang), "help")]);
     }
     if ga {
         rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
@@ -2660,8 +2675,10 @@ mod tests {
 
     #[test]
     fn ga_menu_switch_only_when_multi() {
-        assert!(format!("{:?}", ga_main_menu(Lang::Ru, true, false)).contains("g:selmenu"));
-        assert!(!format!("{:?}", ga_main_menu(Lang::Ru, false, false)).contains("g:selmenu"));
+        assert!(format!("{:?}", ga_main_menu(Lang::Ru, true, false, false)).contains("g:selmenu"));
+        assert!(
+            !format!("{:?}", ga_main_menu(Lang::Ru, false, false, false)).contains("g:selmenu")
+        );
     }
 
     #[test]
@@ -2673,12 +2690,38 @@ mod tests {
             true,
             false,
             LangMode::Both,
+            false,
         ));
         assert!(both.contains(&"lang:pick".to_string()));
         for mode in [LangMode::Ru, LangMode::En] {
-            let single = all_callback_data(&my_configs_menu(Lang::Ru, &names, true, false, mode));
+            let single =
+                all_callback_data(&my_configs_menu(Lang::Ru, &names, true, false, mode, false));
             assert!(!single.contains(&"lang:pick".to_string()));
         }
+    }
+
+    #[test]
+    fn help_button_only_when_help_or_support_set() {
+        let names = vec!["k7q-phone".to_string()];
+        let user = |help| {
+            all_callback_data(&my_configs_menu(
+                Lang::Ru,
+                &names,
+                true,
+                false,
+                LangMode::Both,
+                help,
+            ))
+        };
+        assert!(!user(false).contains(&"help".to_string()));
+        assert!(user(true).contains(&"help".to_string()));
+        let ga = |help| all_callback_data(&ga_main_menu(Lang::Ru, false, false, help));
+        assert!(!ga(false).contains(&"help".to_string()));
+        assert!(ga(true).contains(&"help".to_string()));
+        // владелец: ни при каких слотах
+        let caps = crate::vpn::InstallerCaps::default();
+        assert!(!all_callback_data(&main_menu(Lang::Ru, &caps)).contains(&"help".to_string()));
+        assert_eq!(all_callback_data(&help_menu(Lang::Ru)), vec!["menu"]);
     }
 
     #[test]
@@ -2690,6 +2733,7 @@ mod tests {
             false,
             false,
             LangMode::Both,
+            false,
         ));
         assert!(!blocked.contains(&"my:new".to_string()), "{blocked:?}");
         assert!(
@@ -2704,6 +2748,7 @@ mod tests {
             true,
             true,
             LangMode::Both,
+            false,
         ));
         assert!(open.contains(&"my:new".to_string()), "{open:?}");
         // групповой админ возвращается в своё меню
@@ -2714,10 +2759,13 @@ mod tests {
     fn ga_menu_shows_my_configs_only_for_users() {
         for multi in [false, true] {
             assert!(
-                all_callback_data(&ga_main_menu(Lang::Ru, multi, true)).contains(&"my".to_string())
+                all_callback_data(&ga_main_menu(Lang::Ru, multi, true, false))
+                    .contains(&"my".to_string())
             );
-            assert!(!all_callback_data(&ga_main_menu(Lang::Ru, multi, false))
-                .contains(&"my".to_string()));
+            assert!(
+                !all_callback_data(&ga_main_menu(Lang::Ru, multi, false, false))
+                    .contains(&"my".to_string())
+            );
         }
     }
 
@@ -2913,7 +2961,8 @@ mod tests {
         assert!(has_net(&net_caps(false, false, true)));
         // У группового админа своё меню — без «Сети» при любых caps.
         assert!(
-            !all_callback_data(&ga_main_menu(Lang::Ru, true, true)).contains(&"net".to_string())
+            !all_callback_data(&ga_main_menu(Lang::Ru, true, true, false))
+                .contains(&"net".to_string())
         );
     }
 

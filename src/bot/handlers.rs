@@ -31,6 +31,7 @@ pub enum SchedField {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Menu,
+    Help,
     List,
     Add,
     Stats,
@@ -179,6 +180,7 @@ pub enum Action {
 fn parse_callback(data: &str) -> Action {
     match data {
         "menu" => Action::Menu,
+        "help" => Action::Help,
         "list" => Action::List,
         "add" => Action::Add,
         "addbulk" => Action::AddBulk,
@@ -636,6 +638,31 @@ pub(crate) fn service_name(store: &Store, lang: Lang) -> Option<String> {
         None,
         None,
     )
+}
+
+/// Есть ли что показать на экране помощи: задан `help` или `support`.
+pub(crate) fn help_available(store: &Store, lang: Lang) -> bool {
+    texts::render(store, Slot::Help, lang, None, None, None).is_some()
+        || texts::render(store, Slot::Support, lang, None, None, None).is_some()
+}
+
+/// Текст главного меню группового админа: заголовок (с группой, если она
+/// известна) и объявление под ним. Единая точка для всех мест, где рисуется
+/// его домашний экран. `is_user` — есть ли у него строка в `users`.
+pub(crate) fn ga_home_text(
+    store: &Store,
+    lang: Lang,
+    uid: i64,
+    group: Option<&str>,
+    now: i64,
+) -> String {
+    let service = service_name(store, lang);
+    let title = match group {
+        Some(g) => i18n::ga_menu_title(lang, g, service.as_deref()),
+        None => i18n::menu_title(lang, service.as_deref()),
+    };
+    let motd = crate::texts::active_motd(store, lang, store.user(uid).is_some(), true, now);
+    i18n::with_motd(title, motd.as_deref())
 }
 
 /// Уводит синхронную работу с реактора — как `collector` уводит запись
@@ -1125,9 +1152,12 @@ pub fn home_menu(
     uid: i64,
 ) -> InlineKeyboardMarkup {
     match role {
-        Role::GroupAdmin(groups) => {
-            menu::ga_main_menu(lang, groups.len() > 1, settings.user(uid).is_some())
-        }
+        Role::GroupAdmin(groups) => menu::ga_main_menu(
+            lang,
+            groups.len() > 1,
+            settings.user(uid).is_some(),
+            help_available(settings, lang),
+        ),
         Role::User => menu::user_home_menu(lang),
         Role::Owner | Role::Denied => menu::main_menu(lang, caps),
     }
@@ -1192,6 +1222,8 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
     let owns = |name: &str| self_service() && settings.client_owner(name) == Some(uid);
     match action {
         Menu | Lang(_) | Unknown => true,
+        // Экран помощи — пользователю и групповому админу; владельцу не нужен.
+        Help => matches!(role, Role::User | Role::GroupAdmin(_)),
         MyConfigs | MyIssue => self_service(),
         MyCard(n) | MyRegenAsk(n) | MyRegenRun(n) | MyDeleteAsk(n) | MyDeleteRun(n) => owns(n),
         // Доступно всем аутентифицированным ролям. Шаги диалога создания
@@ -1730,6 +1762,7 @@ async fn message_handler(
                     lang,
                     multi,
                     settings.user(uid).is_some(),
+                    help_available(&settings, lang),
                 ))
                 .await?;
                 // Уведомить владельцев о новом админе.
@@ -1755,6 +1788,7 @@ async fn message_handler(
                     lang,
                     multi,
                     settings.user(uid).is_some(),
+                    help_available(&settings, lang),
                 ))
                 .await?;
             }
@@ -2989,17 +3023,15 @@ async fn message_handler(
                             let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
                             bot.send_message(
                                 msg.chat.id,
-                                render::pad_width(&i18n::ga_menu_title(
+                                render::pad_width(&ga_home_text(
+                                    &settings,
                                     lang,
-                                    &gname,
-                                    service_name(&settings, lang).as_deref(),
+                                    uid,
+                                    Some(&gname),
+                                    now_epoch(),
                                 )),
                             )
-                            .reply_markup(menu::ga_main_menu(
-                                lang,
-                                groups.len() > 1,
-                                settings.user(uid).is_some(),
-                            ))
+                            .reply_markup(home_menu(&role, lang, &vpn.caps().await, &settings, uid))
                             .parse_mode(ParseMode::Html)
                             .await?;
                         }
@@ -3836,16 +3868,8 @@ async fn callback_handler(
                             &bot,
                             chat,
                             msg_id,
-                            i18n::ga_menu_title(
-                                lang,
-                                &gname,
-                                service_name(&settings, lang).as_deref(),
-                            ),
-                            menu::ga_main_menu(
-                                lang,
-                                groups.len() > 1,
-                                settings.user(uid).is_some(),
-                            ),
+                            ga_home_text(&settings, lang, uid, Some(&gname), now_epoch()),
+                            home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                         )
                         .await;
                     }
@@ -3868,6 +3892,46 @@ async fn callback_handler(
                 }
             }
         }
+        Action::Help => {
+            let help = crate::texts::render(&settings, Slot::Help, lang, None, None, None);
+            let support = crate::texts::render(&settings, Slot::Support, lang, None, None, None);
+            if help.is_none() && support.is_none() {
+                // Кнопка устарела (тексты сняли): просто домашний экран.
+                // Дальше как «Меню» — повторяем её ветку через общий путь.
+                match &role {
+                    Role::User => {
+                        users::show_my_configs(&bot, chat, Some(msg_id), lang, &settings, uid)
+                            .await;
+                    }
+                    Role::GroupAdmin(groups) => match current_ga_group(&settings, uid, groups) {
+                        Some(gid) => {
+                            let gname = settings.group(gid).map(|g| g.name).unwrap_or_default();
+                            edit_or_send(
+                                &bot,
+                                chat,
+                                msg_id,
+                                ga_home_text(&settings, lang, uid, Some(&gname), now_epoch()),
+                                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
+                            )
+                            .await;
+                        }
+                        None => {
+                            show_group_select(&bot, chat, msg_id, lang, &settings, groups).await
+                        }
+                    },
+                    Role::Owner | Role::Denied => {}
+                }
+            } else {
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::help_screen(lang, help.as_deref(), support.as_deref()),
+                    menu::help_menu(lang),
+                )
+                .await;
+            }
+        }
         Action::GroupSelectMenu => {
             if let Role::GroupAdmin(groups) = &role {
                 show_group_select(&bot, chat, msg_id, lang, &settings, groups).await;
@@ -3876,15 +3940,15 @@ async fn callback_handler(
         Action::GroupSelect(id) => {
             // Принадлежность группы роли уже проверена в authorize —
             // здесь `groups` нужен только для рендера (groups.len()).
-            if let Role::GroupAdmin(groups) = &role {
+            if matches!(role, Role::GroupAdmin(_)) {
                 settings.set_current_group(uid, id);
                 let gname = settings.group(id).map(|g| g.name).unwrap_or_default();
                 edit_or_send(
                     &bot,
                     chat,
                     msg_id,
-                    i18n::ga_menu_title(lang, &gname, service_name(&settings, lang).as_deref()),
-                    menu::ga_main_menu(lang, groups.len() > 1, settings.user(uid).is_some()),
+                    ga_home_text(&settings, lang, uid, Some(&gname), now_epoch()),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
             }
@@ -4952,11 +5016,20 @@ async fn callback_handler(
                     let at = (!welcomed).then_some(msg_id);
                     users::show_my_configs(&bot, chat, at, l, &settings, uid).await;
                 } else {
+                    let text = match &role {
+                        Role::GroupAdmin(groups) => {
+                            let gname = current_ga_group(&settings, uid, groups)
+                                .and_then(|g| settings.group(g))
+                                .map(|g| g.name);
+                            ga_home_text(&settings, l, uid, gname.as_deref(), now_epoch())
+                        }
+                        _ => i18n::menu_title(l, service_name(&settings, l).as_deref()),
+                    };
                     edit_or_send(
                         &bot,
                         chat,
                         msg_id,
-                        i18n::menu_title(l, service_name(&settings, l).as_deref()),
+                        text,
                         home_menu(&role, l, &vpn.caps().await, &settings, uid),
                     )
                     .await;
@@ -6700,6 +6773,47 @@ mod tests {
     }
 
     #[test]
+    fn parse_callback_help() {
+        assert_eq!(parse_callback("help"), Action::Help);
+    }
+
+    #[test]
+    fn help_available_follows_slots() {
+        use crate::texts::Slot;
+        let store = Store::open_in_memory();
+        assert!(!help_available(&store, Lang::Ru));
+        assert!(store.set_text(Slot::Support, Lang::Ru, "@h"));
+        assert!(help_available(&store, Lang::Ru));
+        let store = Store::open_in_memory();
+        assert!(store.set_text(Slot::Help, Lang::En, "Rules"));
+        assert!(help_available(&store, Lang::Ru), "пустой язык берёт другой");
+    }
+
+    #[test]
+    fn ga_home_text_appends_motd_by_audience() {
+        use crate::texts::{Audience, MotdMeta, Slot};
+        let store = Store::open_in_memory();
+        store.add_user(7, "Ann", None, 1, 10);
+        assert!(store.set_text(Slot::Motd, Lang::Ru, "Работы"));
+        let plain = i18n::ga_menu_title(Lang::Ru, "fam", None);
+        let t = ga_home_text(&store, Lang::Ru, 7, Some("fam"), 100);
+        assert_eq!(t, format!("{plain}\n\n📢 Работы"));
+        store.set_motd_meta(&MotdMeta {
+            audience: Audience::Users,
+            expires_at: None,
+        });
+        // админ с строкой в users видит объявление для пользователей
+        assert!(ga_home_text(&store, Lang::Ru, 7, Some("fam"), 100).contains("📢"));
+        // админ без строки в users — нет
+        assert_eq!(ga_home_text(&store, Lang::Ru, 8, Some("fam"), 100), plain);
+        // без группы — заголовок без группы
+        assert_eq!(
+            ga_home_text(&store, Lang::Ru, 8, None, 100),
+            i18n::menu_title(Lang::Ru, None)
+        );
+    }
+
+    #[test]
     fn parse_callback_listfilter_variants() {
         use crate::vpn::model::ClientFilter;
         assert_eq!(
@@ -7139,7 +7253,8 @@ mod tests {
             menu::confirm_group_delete_clients_menu(Lang::Ru, 1),
             menu::confirm_group_regen_menu(Lang::Ru, 1),
             menu::group_select_menu(Lang::Ru, &[sample_group()]),
-            menu::ga_main_menu(Lang::Ru, true, true),
+            menu::ga_main_menu(Lang::Ru, true, true, true),
+            menu::help_menu(Lang::Ru),
             menu::user_home_menu(Lang::Ru),
             menu::my_configs_menu(
                 Lang::Ru,
@@ -7147,6 +7262,7 @@ mod tests {
                 true,
                 true,
                 LangMode::Both,
+                true,
             ),
             menu::my_config_card_menu(Lang::Ru, "k7q-phone"),
             menu::my_confirm_menu(Lang::Ru, "my:rg:k7q-phone", "my:c:k7q-phone"),
@@ -7299,6 +7415,7 @@ mod tests {
             NetBlockRuRun(crate::vpn::BlockRuOp::On),
             NetPortAsk,
             NetPortRun(443),
+            Help,
             MyConfigs,
             MyIssue,
             MyCard("s".into()),
@@ -7440,6 +7557,7 @@ mod tests {
                 NetExitAsk => {}
                 NetExitOffAsk => {}
                 NetExitRun(_) => {}
+                Help => {}
                 MyConfigs | MyIssue | UsersExpiryResume | Users | UserAddPick | UserInvite
                 | UserInviteRevoke | SetUserLimitAsk => {}
                 MyCard(_) | MyRegenAsk(_) | MyRegenRun(_) | MyDeleteAsk(_) | MyDeleteRun(_)
@@ -7651,6 +7769,8 @@ mod tests {
             (Action::NetExitAsk, true, false),
             // Пользователи: управление — только владелец; My* — владельцу и GA
             // без строки в users недоступны.
+            // Помощь: пользователю и GA; владельцу не нужна.
+            (Action::Help, false, true),
             (Action::MyConfigs, false, false),
             (Action::MyIssue, false, false),
             (Action::MyCard("mine".into()), false, false),
@@ -7725,6 +7845,7 @@ mod tests {
                 Action::Menu
                     | Action::Lang(_)
                     | Action::Unknown
+                    | Action::Help
                     | Action::MyConfigs
                     | Action::MyIssue
                     | Action::MyCard(_)
