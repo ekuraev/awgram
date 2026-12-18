@@ -1,0 +1,626 @@
+//! Настраиваемые тексты бота: слоты, проверка разметки и подстановки.
+//! Чистый модуль: без Telegram и без хранилища.
+
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{html_escape, Lang};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Slot {
+    ServiceName,
+    Welcome,
+    Motd,
+    ConfigNote,
+    Support,
+    RenewNote,
+    Help,
+    Denied,
+}
+
+impl Slot {
+    pub const ALL: [Slot; 8] = [
+        Slot::ServiceName,
+        Slot::Welcome,
+        Slot::Motd,
+        Slot::ConfigNote,
+        Slot::Support,
+        Slot::RenewNote,
+        Slot::Help,
+        Slot::Denied,
+    ];
+
+    /// Ключ слота в хранилище (`text:{key}:{ru|en}`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Slot::ServiceName => "service_name",
+            Slot::Welcome => "welcome",
+            Slot::Motd => "motd",
+            Slot::ConfigNote => "config_note",
+            Slot::Support => "support",
+            Slot::RenewNote => "renew_note",
+            Slot::Help => "help",
+            Slot::Denied => "denied",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Slot> {
+        Slot::ALL.into_iter().find(|s| s.key() == k)
+    }
+
+    /// Лимит видимых символов (по худшему случаю подстановок).
+    pub fn limit(self) -> usize {
+        match self {
+            Slot::ServiceName => 32,
+            Slot::Welcome => 1000,
+            Slot::Motd => 600,
+            Slot::ConfigNote => 1500,
+            Slot::Support => 200,
+            Slot::RenewNote => 600,
+            Slot::Help => 3000,
+            Slot::Denied => 600,
+        }
+    }
+
+    /// Простой текст: без тегов, одна строка.
+    pub fn plain(self) -> bool {
+        matches!(self, Slot::ServiceName | Slot::Support)
+    }
+
+    /// Подстановки, доступные в слоте.
+    pub fn vars(self) -> &'static [Var] {
+        match self {
+            Slot::ServiceName => &[],
+            Slot::Support => &[Var::Service],
+            Slot::Welcome => &[Var::Service, Var::Support, Var::Name, Var::Limit, Var::Date],
+            Slot::RenewNote => &[Var::Service, Var::Support, Var::Date],
+            Slot::Motd | Slot::ConfigNote | Slot::Help | Slot::Denied => {
+                &[Var::Service, Var::Support]
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Var {
+    Service,
+    Support,
+    Name,
+    Limit,
+    Date,
+}
+
+impl Var {
+    const ALL: [Var; 5] = [Var::Service, Var::Support, Var::Name, Var::Limit, Var::Date];
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Var::Service => "{service}",
+            Var::Support => "{support}",
+            Var::Name => "{name}",
+            Var::Limit => "{limit}",
+            Var::Date => "{date}",
+        }
+    }
+
+    /// Наибольшая видимая длина подставляемого значения.
+    pub fn max_len(self) -> usize {
+        match self {
+            Var::Service => 32,
+            Var::Support => 200,
+            Var::Name => 64,
+            Var::Limit => 2,
+            Var::Date => 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LangMode {
+    #[default]
+    Both,
+    Ru,
+    En,
+}
+
+impl LangMode {
+    pub fn forced(self) -> Option<Lang> {
+        match self {
+            LangMode::Both => None,
+            LangMode::Ru => Some(Lang::Ru),
+            LangMode::En => Some(Lang::En),
+        }
+    }
+
+    pub fn next(self) -> LangMode {
+        match self {
+            LangMode::Both => LangMode::Ru,
+            LangMode::Ru => LangMode::En,
+            LangMode::En => LangMode::Both,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextError {
+    Empty,
+    TooLong { len: usize, limit: usize },
+    MultiLine,
+    BadTag(String),
+    Unbalanced,
+    BadLink(String),
+    Unescaped,
+}
+
+const ENTITIES: [&str; 4] = ["&lt;", "&gt;", "&amp;", "&quot;"];
+const LINK_SCHEMES: [&str; 3] = ["http://", "https://", "tg://"];
+
+/// Обратное к экранированию: `&lt; &gt; &quot; &amp;` -> символы.
+/// `&amp;` разбирается последним, чтобы `&amp;lt;` дало `&lt;`, а не `<`.
+pub fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// Убирает теги `<tg-emoji …>` и `</tg-emoji>`, оставляя внутренний текст.
+fn drop_emoji_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let is_emoji = tail.starts_with("</tg-emoji>")
+            || (tail.starts_with("<tg-emoji")
+                && tail[9..].starts_with(|c: char| c == '>' || c.is_whitespace()));
+        match tail.find('>') {
+            Some(end) if is_emoji => rest = &tail[end + 1..],
+            _ => {
+                out.push('<');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Снимает все теги (для простых слотов). Одиночный `<` без `>` остаётся.
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        match rest[i..].find('>') {
+            Some(end) => rest = &rest[i + end + 1..],
+            None => {
+                out.push('<');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Проверяет, что каждый `&` в `s` начинает допустимую сущность.
+fn entities_ok(s: &str) -> bool {
+    s.match_indices('&')
+        .all(|(i, _)| ENTITIES.iter().any(|e| s[i..].starts_with(e)))
+}
+
+fn check_href(attrs: &str) -> Result<(), TextError> {
+    let value = attrs
+        .strip_prefix("href=\"")
+        .and_then(|r| r.strip_suffix('"'))
+        .filter(|v| !v.contains('"'))
+        .ok_or_else(|| TextError::BadLink(attrs.to_string()))?;
+    if !entities_ok(value) || value.contains('<') || value.contains('>') {
+        return Err(TextError::Unescaped);
+    }
+    let plain = unescape(value).trim().to_ascii_lowercase();
+    let ok = LINK_SCHEMES
+        .iter()
+        .any(|sc| plain.strip_prefix(sc).is_some_and(|r| !r.is_empty()));
+    if ok {
+        Ok(())
+    } else {
+        Err(TextError::BadLink(value.to_string()))
+    }
+}
+
+fn check_attrs(name: &str, attrs: &str) -> Result<(), TextError> {
+    match name {
+        "a" => check_href(attrs),
+        "pre" | "code" => {
+            let ok = attrs.is_empty()
+                || attrs
+                    .strip_prefix("class=\"language-")
+                    .and_then(|r| r.strip_suffix('"'))
+                    .is_some_and(|l| {
+                        !l.is_empty()
+                            && l.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "_+#-".contains(c))
+                    });
+            if ok {
+                Ok(())
+            } else {
+                Err(TextError::BadTag(name.to_string()))
+            }
+        }
+        "blockquote" if attrs == "expandable" || attrs.is_empty() => Ok(()),
+        "b" | "i" | "u" | "s" | "tg-spoiler" if attrs.is_empty() => Ok(()),
+        _ => Err(TextError::BadTag(name.to_string())),
+    }
+}
+
+const TAGS: [&str; 9] = [
+    "b",
+    "i",
+    "u",
+    "s",
+    "code",
+    "pre",
+    "a",
+    "blockquote",
+    "tg-spoiler",
+];
+
+/// Ручной сканер разметки: белый список, атрибуты, вложенность, экранирование.
+fn validate_markup(s: &str) -> Result<(), TextError> {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let c = rest.chars().next().unwrap_or_default();
+        match c {
+            '>' => return Err(TextError::Unescaped),
+            '&' => {
+                let e = ENTITIES
+                    .iter()
+                    .find(|e| rest.starts_with(**e))
+                    .ok_or(TextError::Unescaped)?;
+                i += e.len();
+            }
+            '<' => {
+                let end = rest.find('>').ok_or(TextError::Unescaped)?;
+                let inner = &rest[1..end];
+                let (closing, body) = match inner.strip_prefix('/') {
+                    Some(b) => (true, b),
+                    None => (false, inner),
+                };
+                if !body.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    return Err(TextError::Unescaped);
+                }
+                let (name, attrs) = match body.split_once(char::is_whitespace) {
+                    Some((n, a)) => (n, a.trim()),
+                    None => (body, ""),
+                };
+                let name = TAGS
+                    .iter()
+                    .find(|t| **t == name)
+                    .ok_or_else(|| TextError::BadTag(name.to_string()))?;
+                if closing {
+                    if !attrs.is_empty() {
+                        return Err(TextError::BadTag((*name).to_string()));
+                    }
+                    if stack.pop() != Some(*name) {
+                        return Err(TextError::Unbalanced);
+                    }
+                } else {
+                    check_attrs(name, attrs)?;
+                    stack.push(name);
+                }
+                i += end + 1;
+            }
+            _ => i += c.len_utf8(),
+        }
+    }
+    if stack.is_empty() {
+        Ok(())
+    } else {
+        Err(TextError::Unbalanced)
+    }
+}
+
+/// Видимые символы: без тегов, сущность = 1 символ, подстановка = её максимум.
+fn visible(slot: Slot, html: &str, vars: bool) -> (usize, bool) {
+    let mut count = 0;
+    let mut any = false;
+    let mut in_tag = false;
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        let c = rest.chars().next().unwrap_or_default();
+        if in_tag {
+            in_tag = c != '>';
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '<' && rest.contains('>') {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if c == '&' {
+            if let Some(e) = ENTITIES.iter().find(|e| rest.starts_with(**e)) {
+                count += 1;
+                any = true;
+                i += e.len();
+                continue;
+            }
+        }
+        if vars && c == '{' {
+            if let Some(v) = slot.vars().iter().find(|v| rest.starts_with(v.token())) {
+                count += v.max_len();
+                any = true;
+                i += v.token().len();
+                continue;
+            }
+        }
+        count += 1;
+        any |= !c.is_whitespace();
+        i += c.len_utf8();
+    }
+    (count, any)
+}
+
+/// Видимая длина по худшему случаю подстановок.
+pub fn worst_len(slot: Slot, html: &str) -> usize {
+    visible(slot, html, true).0
+}
+
+/// Приводит и проверяет текст слота; возвращает то, что хранится.
+pub fn normalize(slot: Slot, html: &str) -> Result<String, TextError> {
+    let text = drop_emoji_tags(html.trim());
+    let text = if slot.plain() {
+        let t = html_escape(&unescape(&strip_tags(&text)));
+        let t = t.trim().to_string();
+        if t.contains('\n') || t.contains('\r') {
+            return Err(TextError::MultiLine);
+        }
+        t
+    } else {
+        validate_markup(&text)?;
+        text
+    };
+    if !visible(slot, &text, false).1 {
+        return Err(TextError::Empty);
+    }
+    let len = worst_len(slot, &text);
+    if len > slot.limit() {
+        return Err(TextError::TooLong {
+            len,
+            limit: slot.limit(),
+        });
+    }
+    Ok(text)
+}
+
+#[derive(Default)]
+pub struct Vars<'a> {
+    pub service: &'a str,
+    pub support: &'a str,
+    pub name: Option<&'a str>,
+    pub limit: Option<i64>,
+    pub date: Option<&'a str>,
+}
+
+impl Vars<'_> {
+    fn value(&self, v: Var) -> String {
+        match v {
+            Var::Service => html_escape(self.service),
+            Var::Support => html_escape(self.support),
+            Var::Name => html_escape(
+                &self
+                    .name
+                    .unwrap_or_default()
+                    .chars()
+                    .take(Var::Name.max_len())
+                    .collect::<String>(),
+            ),
+            Var::Limit => self.limit.map(|l| l.to_string()).unwrap_or_default(),
+            Var::Date => html_escape(self.date.unwrap_or_default()),
+        }
+    }
+}
+
+/// Подставляет значения за один проход (значения не пересканируются).
+/// Трогает только подстановки, разрешённые в слоте.
+pub fn fill(slot: Slot, html: &str, v: &Vars) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let hit = Var::ALL
+            .into_iter()
+            .find(|x| slot.vars().contains(x) && rest.starts_with(x.token()));
+        match hit {
+            Some(x) => {
+                out.push_str(&v.value(x));
+                rest = &rest[x.token().len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Правило пустого языка: свой язык, иначе другой.
+pub fn pick<'a>(want: Lang, ru: Option<&'a str>, en: Option<&'a str>) -> Option<(&'a str, Lang)> {
+    let (own, other) = match want {
+        Lang::Ru => ((ru, Lang::Ru), (en, Lang::En)),
+        Lang::En => ((en, Lang::En), (ru, Lang::Ru)),
+    };
+    own.0
+        .map(|t| (t, own.1))
+        .or_else(|| other.0.map(|t| (t, other.1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_keys_roundtrip() {
+        for s in Slot::ALL {
+            assert_eq!(Slot::from_key(s.key()), Some(s));
+        }
+        assert_eq!(Slot::from_key("nope"), None);
+    }
+    #[test]
+    fn limits_match_spec() {
+        assert_eq!(Slot::ServiceName.limit(), 32);
+        assert_eq!(Slot::Welcome.limit(), 1000);
+        assert_eq!(Slot::Motd.limit(), 600);
+        assert_eq!(Slot::ConfigNote.limit(), 1500);
+        assert_eq!(Slot::Support.limit(), 200);
+        assert_eq!(Slot::RenewNote.limit(), 600);
+        assert_eq!(Slot::Help.limit(), 3000);
+        assert_eq!(Slot::Denied.limit(), 600);
+    }
+    #[test]
+    fn normalize_accepts_whitelisted_markup() {
+        let t = "<b>Hi</b> <a href=\"https://x.io\">x</a> <code>a &lt; b</code>";
+        assert_eq!(normalize(Slot::Help, t).unwrap(), t);
+    }
+    #[test]
+    fn normalize_rejects_unknown_tag() {
+        assert_eq!(
+            normalize(Slot::Help, "<script>x</script>"),
+            Err(TextError::BadTag("script".into()))
+        );
+    }
+    #[test]
+    fn normalize_rejects_bad_nesting() {
+        assert_eq!(
+            normalize(Slot::Help, "<b><i>x</b></i>"),
+            Err(TextError::Unbalanced)
+        );
+        assert_eq!(normalize(Slot::Help, "<b>x"), Err(TextError::Unbalanced));
+    }
+    #[test]
+    fn normalize_rejects_js_link() {
+        assert!(matches!(
+            normalize(Slot::Help, "<a href=\"javascript:1\">x</a>"),
+            Err(TextError::BadLink(_))
+        ));
+    }
+    #[test]
+    fn normalize_rejects_raw_angle_and_amp() {
+        assert_eq!(normalize(Slot::Help, "a < b"), Err(TextError::Unescaped));
+        assert_eq!(normalize(Slot::Help, "a & b"), Err(TextError::Unescaped));
+    }
+    #[test]
+    fn normalize_plain_strips_tags_and_rejects_newline() {
+        assert_eq!(
+            normalize(Slot::ServiceName, "<b>Nord</b> VPN").unwrap(),
+            "Nord VPN"
+        );
+        assert_eq!(normalize(Slot::Support, "a\nb"), Err(TextError::MultiLine));
+    }
+    #[test]
+    fn normalize_drops_custom_emoji_tag() {
+        assert_eq!(
+            normalize(Slot::Motd, "<tg-emoji emoji-id=\"5\">🔥</tg-emoji> hi").unwrap(),
+            "🔥 hi"
+        );
+    }
+    #[test]
+    fn normalize_empty_and_too_long() {
+        assert_eq!(normalize(Slot::Motd, "  "), Err(TextError::Empty));
+        assert_eq!(
+            normalize(Slot::ServiceName, &"x".repeat(33)),
+            Err(TextError::TooLong { len: 33, limit: 32 })
+        );
+    }
+    #[test]
+    fn worst_len_counts_placeholders_at_max() {
+        assert_eq!(worst_len(Slot::Welcome, "<b>{name}</b>!"), 65);
+        assert_eq!(worst_len(Slot::Motd, "{name}"), 6); /* не подстановка этого слота */
+        let t = format!("{}{{support}}", "x".repeat(401));
+        assert_eq!(
+            normalize(Slot::Motd, &t),
+            Err(TextError::TooLong {
+                len: 601,
+                limit: 600
+            })
+        );
+    }
+    #[test]
+    fn fill_escapes_values() {
+        let v = Vars {
+            service: "A&B",
+            support: "a<b",
+            name: Some("<b>Bob</b> & co"),
+            limit: Some(2),
+            date: Some("01.01"),
+        };
+        assert_eq!(
+            fill(
+                Slot::Welcome,
+                "<code>{name}</code> {service} {support} {limit} {date}",
+                &v
+            ),
+            "<code>&lt;b&gt;Bob&lt;/b&gt; &amp; co</code> A&amp;B a&lt;b 2 01.01"
+        );
+    }
+    #[test]
+    fn fill_is_single_pass_and_leaves_unknown() {
+        let v = Vars {
+            service: "{support}",
+            support: "S",
+            ..Default::default()
+        };
+        assert_eq!(
+            fill(Slot::Motd, "{service} {name} {foo}", &v),
+            "{support} {name} {foo}"
+        );
+    }
+    #[test]
+    fn fill_truncates_name() {
+        let long = "я".repeat(100);
+        let v = Vars {
+            name: Some(&long),
+            ..Default::default()
+        };
+        assert_eq!(fill(Slot::Welcome, "{name}", &v).chars().count(), 64);
+    }
+    #[test]
+    fn pick_falls_back_to_other_language() {
+        assert_eq!(pick(Lang::En, Some("р"), None), Some(("р", Lang::Ru)));
+        assert_eq!(pick(Lang::En, Some("р"), Some("e")), Some(("e", Lang::En)));
+        assert_eq!(pick(Lang::Ru, None, None), None);
+    }
+    #[test]
+    fn lang_mode_forced_and_cycle() {
+        assert_eq!(LangMode::Both.forced(), None);
+        assert_eq!(LangMode::En.forced(), Some(Lang::En));
+        assert_eq!(LangMode::Both.next().next().next(), LangMode::Both);
+    }
+
+    #[test]
+    fn unescape_reverses_entities_without_double_decoding() {
+        assert_eq!(
+            unescape("a &lt; b &gt; &quot;c&quot; &amp; d"),
+            "a < b > \"c\" & d"
+        );
+        assert_eq!(unescape("&amp;lt;"), "&lt;");
+        assert_eq!(unescape(&html_escape("A&B <x>")), "A&B <x>");
+    }
+
+    #[test]
+    fn plain_slot_stores_escaped_text() {
+        assert_eq!(
+            normalize(Slot::ServiceName, "A &amp; B").unwrap(),
+            "A &amp; B"
+        );
+        assert_eq!(normalize(Slot::ServiceName, "A & B").unwrap(), "A &amp; B");
+    }
+}
