@@ -198,8 +198,9 @@ end date).
 - «Service name» and «Support» are plain single-line text: formatting is
   dropped, a line break is rejected.
 - An empty (whitespace-only) text is rejected.
-- The limit counts visible characters, without tags, an entity such as
-  `&lt;` is one character, and a placeholder counts at its maximum:
+- The limit counts visible characters the way Telegram does (in UTF-16
+  units: most emoji count as two), without tags, an entity such as `&lt;` is
+  one character, and a placeholder counts at its maximum:
   `{support}` 200, `{service}` 32, `{name}` 64, `{date}` 20, `{limit}` 2.
   Slot limits: «Service name» 32, «Welcome» 1000, «Announcement» 600,
   «Config instructions» 1500, «Support» 200, «How to renew» 600, «Help»
@@ -211,6 +212,11 @@ end date).
   if it is set nowhere, the bot's standard text applies. «Reply to
   strangers» replaces the reply to any message from a person without access,
   not only to `/start`; button presses from such people are still ignored.
+- `{support}` is substituted with the `{service}` inside «Support» already
+  filled in. If no visible characters are left after substitution (for
+  example, the text is just `{support}` and «Support» is not set), it is not
+  sent: the bot's standard text applies, and the announcement is not shown
+  and counts as not delivered in a broadcast.
 
 **Welcome.** The «Welcome» slot goes to a new user as a separate message. If
 the person has not chosen a language yet, they first see the language
@@ -228,7 +234,9 @@ available while the announcement is set and not expired. The bot shows the
 number of recipients and waits for confirmation.
 
 - Recipients are users and group admins per the chosen audience, without
-  duplicates; owners and users with an expired deadline do not get it.
+  duplicates; owners do not get it. A user with an expired deadline does not
+  get it as a user, but if they are also a group admin and the audience
+  includes admins («everyone» or «group admins»), they still receive it.
 - Sending is sequential, one message at a time with a pause of about 50 ms,
   to each person in their language (with the empty-language rule). At most
   one broadcast runs at a time; pressing again says one is already running.
@@ -237,8 +245,11 @@ number of recipients and waits for confirmation.
   the user's deadline ran out), nothing is sent to them and they count as
   not delivered.
 - A recipient the bot cannot write to (never opened the bot or blocked it)
-  also counts as not delivered; the others are not affected. When it
-  finishes, the initiator gets a «delivered / not delivered» report.
+  also counts as not delivered; the others are not affected. If Telegram
+  asks to wait (rate limit), the broadcast waits the given time, at most
+  30 s, and tries that recipient once more; if that fails too, they count
+  as not delivered. When it finishes, the initiator gets a «delivered / not
+  delivered» report.
 - A broadcast is not resumed after a bot restart: one cut off midway is not
   finished and sends no report; run it again.
 
@@ -263,6 +274,11 @@ audience = "users"
 
 - `version = 1` is required; an unknown version is rejected without parsing
   the rest. The file is UTF-8, at most 64 KB (a leading BOM is fine).
+- The file's sections are the slot keys: `service_name` is «Service name»,
+  `welcome` «Welcome», `motd` «Announcement», `config_note` «Config
+  instructions», `support` «Support», `renew_note` «How to renew», `help`
+  «Help», `denied` «Reply to strangers». Each section has the keys `ru` and
+  `en`.
 - Values are the same HTML that is stored in the slots, with the same tags
   and limits; for «Service name» and «Support» tags are dropped. `audience`
   is allowed only in `[motd]` and takes `"all"`, `"users"` or `"admins"`.

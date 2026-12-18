@@ -135,7 +135,7 @@ as before.
 | Placeholder | Value |
 |---|---|
 | `{service}` | the service name («AmneziaWG» by default) |
-| `{support}` | the «Support» slot text (empty if not set) |
+| `{support}` | the «Support» slot text with its `{service}` filled in (empty if not set) |
 | `{name}` | the person's Telegram name |
 | `{limit}` | their config limit |
 | `{date}` | the access end date or «no end date» |
@@ -145,8 +145,8 @@ as before.
   down (`3d`, `12h`, `2w`), after which it is no longer shown; «📣 Send to
   everyone now» — send the announcement to each recipient as a separate
   message, without waiting for the person to open the bot (one by one, with
-  a report to you; owners and users with an expired deadline do not get
-  it).
+  a report to you; owners do not get it, users with an expired deadline
+  only as group admins when the audience includes them).
 - 🌐 **Language mode**: the «🌐 Languages» button on the Settings screen
   cycles «both» → «ru only» → «en only». In single-language mode the bot
   speaks that language to everyone, the user has no «🌐 Language» button,
