@@ -858,6 +858,18 @@ pub async fn clear_motd_expiry(
 /// Пауза между сообщениями рассылки: держит бота ниже лимитов Telegram.
 const BROADCAST_PAUSE: Duration = Duration::from_millis(50);
 
+/// Дольше этого рассылка не ждёт по флуд-контролю Telegram.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+
+/// Сколько ждать перед единственным повтором отправки: только при 429
+/// `RetryAfter` (не дольше `RETRY_AFTER_CAP`); прочие ошибки не повторяются.
+pub fn retry_delay(e: &teloxide::RequestError) -> Option<Duration> {
+    match e {
+        teloxide::RequestError::RetryAfter(s) => Some(s.duration().min(RETRY_AFTER_CAP)),
+        _ => None,
+    }
+}
+
 /// Объявление задано хотя бы на одном языке и не истекло.
 pub fn motd_live(store: &Store, now: i64) -> bool {
     let set =
@@ -1042,14 +1054,27 @@ pub async fn broadcast(
                     // Текст — в момент отправки: объявление могли снять или
                     // поменять аудиторию посреди рассылки. Замок БД не
                     // держится через отправку — `broadcast_text` его отпускает.
-                    let Some(text) = broadcast_text(&store, to, now_epoch()) else {
+                    let send = || async {
+                        let text = broadcast_text(&store, to, now_epoch())?;
+                        Some(
+                            bot.send_message(ChatId(to), text)
+                                .parse_mode(ParseMode::Html)
+                                .await,
+                        )
+                    };
+                    let Some(mut res) = send().await else {
                         return false;
                     };
-                    match bot
-                        .send_message(ChatId(to), text)
-                        .parse_mode(ParseMode::Html)
-                        .await
-                    {
+                    // Флуд-контроль: ждём, сколько просит Telegram, и пробуем
+                    // ещё раз (текст — заново, его могли снять за время ожидания).
+                    if let Some(wait) = res.as_ref().err().and_then(retry_delay) {
+                        tokio::time::sleep(wait).await;
+                        let Some(again) = send().await else {
+                            return false;
+                        };
+                        res = again;
+                    }
+                    match res {
                         Ok(_) => true,
                         Err(e) => {
                             tracing::debug!(error = %e, "объявление не доставлено");
@@ -1772,6 +1797,24 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), vec![1, 2, 3, 4, 5]);
         // Пауза между сообщениями: четыре промежутка по 50 мс.
         assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn retry_delay_only_for_flood_control() {
+        use teloxide::types::Seconds;
+        use teloxide::{ApiError, RequestError};
+        let after = |s| RequestError::RetryAfter(Seconds::from_seconds(s));
+        assert_eq!(retry_delay(&after(3)), Some(Duration::from_secs(3)));
+        assert_eq!(retry_delay(&after(30)), Some(Duration::from_secs(30)));
+        // Дольше 30 с не ждём.
+        assert_eq!(retry_delay(&after(600)), Some(Duration::from_secs(30)));
+        assert_eq!(retry_delay(&RequestError::Api(ApiError::BotBlocked)), None);
+        assert_eq!(
+            retry_delay(&RequestError::Io(std::sync::Arc::new(
+                std::io::Error::other("x")
+            ))),
+            None
+        );
     }
 
     #[test]
