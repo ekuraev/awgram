@@ -100,7 +100,7 @@ async fn warn<N: Notifier>(store: &Store, n: &N, u: &UserRow, stage: i64, now: i
     }
     let label = crate::i18n::user_label(u);
     let lang = store.lang(u.user_id);
-    let (support, renew) = crate::bot::users::support_and_renew(store, lang, u.expires_at);
+    let (support, renew) = crate::texts::support_and_renew(store, lang, u.expires_at);
     n.user(
         u.user_id,
         crate::i18n::user_expiry_warn_user(lang, exp, now, support.as_deref(), renew.as_deref()),
@@ -203,7 +203,7 @@ fn still_sweep(store: &Store, uid: i64, now: i64) -> bool {
 async fn announce<N: Notifier>(store: &Store, n: &N, u: &UserRow, removed: usize) {
     let label = crate::i18n::user_label(u);
     let lang = store.lang(u.user_id);
-    let (support, renew) = crate::bot::users::support_and_renew(store, lang, u.expires_at);
+    let (support, renew) = crate::texts::support_and_renew(store, lang, u.expires_at);
     n.user(
         u.user_id,
         crate::i18n::user_expired_user(lang, removed, support.as_deref(), renew.as_deref()),

@@ -21,9 +21,7 @@ use crate::bot::users::user_is_expired;
 use crate::bot::State;
 use crate::i18n::{self, html_escape, lang_code, parse_lang, Lang};
 use crate::store::{EventKind, Store};
-use crate::texts::{
-    self, Audience, Import, ImportError, LangMode, Slot, TextError, Vars, DEFAULT_SERVICE,
-};
+use crate::texts::{self, Audience, Import, ImportError, LangMode, Slot, TextError, Vars};
 
 /// Сколько видимых символов текста показывает карточка на язык.
 const CARD_EXCERPT: usize = 200;
@@ -243,14 +241,8 @@ pub fn preview_text(
     default_limit: i64,
     now: i64,
 ) -> String {
-    // Название и поддержка — как у получателя с этим языком; простые слоты
-    // хранятся экранированными, а `fill` экранирует значения сам.
-    let service = texts::render(store, Slot::ServiceName, lang, None, None, None)
-        .map(|s| texts::unescape(&s))
-        .unwrap_or_else(|| DEFAULT_SERVICE.to_string());
-    let support = texts::render(store, Slot::Support, lang, None, None, None)
-        .map(|s| texts::unescape(&s))
-        .unwrap_or_default();
+    // Название и поддержка — как у получателя с этим языком (как в `texts::render`).
+    let (service, support) = texts::service_and_support(store, lang);
     let date = i18n::fmt_date(now + PREVIEW_DAYS * 86_400);
     let vars = Vars {
         service: &service,
@@ -1397,6 +1389,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_equals_render_with_nested_service_in_support() {
+        let s = store();
+        s.set_text(Slot::ServiceName, Lang::Ru, "Nord");
+        s.set_text(Slot::Support, Lang::Ru, "{service} help: @x");
+        let html = "{name} {limit} {date} {service} {support}";
+        s.set_text(Slot::Welcome, Lang::Ru, html);
+        let now = 1_700_000_000;
+        let p = preview_text(&s, Slot::Welcome, html, Lang::Ru, "Ann", 3, now);
+        let date = fmt_date(now + 30 * 86_400);
+        let real = texts::render(
+            &s,
+            Slot::Welcome,
+            Lang::Ru,
+            Some("Ann"),
+            Some(3),
+            Some(&date),
+        );
+        assert_eq!(real.as_deref(), Some(p.as_str()));
+        assert!(p.ends_with("Nord Nord help: @x"), "{p}");
+    }
+
+    #[test]
     fn confirm_decision_checks_state_and_preview() {
         let st = || State::ConfirmText {
             slot: Slot::Help,
@@ -1621,6 +1635,17 @@ mod tests {
         assert_eq!(broadcast_text(&s, 7, 0).as_deref(), Some("📢 Привет"));
         // Ни пользователь, ни админ — объявление ему не адресовано.
         assert_eq!(broadcast_text(&s, 8, 0), None);
+    }
+
+    #[test]
+    fn broadcast_text_none_when_motd_empty_after_fill() {
+        let s = store();
+        add_user(&s, 7, None);
+        // Объявление — только поддержка, а она не задана: слать нечего.
+        s.set_text(Slot::Motd, Lang::Ru, "<b>{support}</b>");
+        assert_eq!(broadcast_text(&s, 7, 0), None);
+        s.set_text(Slot::Support, Lang::Ru, "@x");
+        assert_eq!(broadcast_text(&s, 7, 0).as_deref(), Some("📢 <b>@x</b>"));
     }
 
     #[test]

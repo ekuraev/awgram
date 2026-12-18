@@ -4117,10 +4117,10 @@ pub fn text_error_reason(lang: Lang, e: &crate::texts::TextError) -> String {
         TextError::Empty => pick(lang, "текст пустой.", "the text is empty."),
         TextError::TooLong { len, limit } => match lang {
             Lang::Ru => format!(
-                "слишком длинный: {len} символов при лимите {limit} (подстановки считаются по наибольшей длине)."
+                "слишком длинный: {len} символов при лимите {limit} (подстановки считаются по наибольшей длине, многие эмодзи — за два символа)."
             ),
             Lang::En => format!(
-                "too long: {len} characters, the limit is {limit} (placeholders count at their longest)."
+                "too long: {len} characters, the limit is {limit} (placeholders count at their longest, many emoji count as two)."
             ),
         },
         TextError::MultiLine => pick(lang, "нужна одна строка.", "it must be one line."),

@@ -191,27 +191,14 @@ fn my_screen_text(
     lines.join("\n")
 }
 
-/// Свои тексты владельца для системных сообщений: контакт поддержки и приписка
-/// о продлении (с подстановкой даты окончания доступа или слова «бессрочно»).
-/// Оба уже экранированный HTML; `None` — слот не задан.
-pub(crate) fn support_and_renew(
-    store: &Store,
-    lang: Lang,
-    expires_at: Option<i64>,
-) -> (Option<String>, Option<String>) {
-    let support = texts::render(store, Slot::Support, lang, None, None, None);
-    let date = expires_at.map_or_else(|| i18n::no_end_date(lang), i18n::fmt_date);
-    let renew = texts::render(store, Slot::RenewNote, lang, None, None, Some(&date));
-    (support, renew)
-}
-
 /// Текст и клавиатура «Моих конфигов». Истёкшему (и потерявшему строку в
 /// users) — только сообщение об истечении. Групповому админу — «Назад» в его
 /// меню; пользователю этот экран домашний, возвращаться некуда.
 fn my_screen(lang: Lang, store: &Store, uid: i64, now: i64) -> (String, InlineKeyboardMarkup) {
     let ga = !store.admin_group_ids(uid).is_empty();
     let user = store.user(uid);
-    let (support, renew) = support_and_renew(store, lang, user.as_ref().and_then(|u| u.expires_at));
+    let (support, renew) =
+        texts::support_and_renew(store, lang, user.as_ref().and_then(|u| u.expires_at));
     let expired = || {
         (
             i18n::my_expired(lang, support.as_deref(), renew.as_deref()),
@@ -1805,6 +1792,18 @@ esac
     #[test]
     fn welcome_text_default_when_slot_unset() {
         let s = Store::open_in_memory();
+        assert_eq!(
+            welcome_text(&s, Lang::Ru, Some("Bob"), &user(None), 2),
+            i18n::user_welcome(Lang::Ru)
+        );
+    }
+
+    #[test]
+    fn welcome_text_default_when_slot_empty_after_fill() {
+        // Приветствие — только поддержка, а она не задана: пустое сообщение
+        // Telegram не примет, поэтому — системное приветствие.
+        let s = Store::open_in_memory();
+        assert!(s.set_text(Slot::Welcome, Lang::Ru, "<b>{support}</b>"));
         assert_eq!(
             welcome_text(&s, Lang::Ru, Some("Bob"), &user(None), 2),
             i18n::user_welcome(Lang::Ru)

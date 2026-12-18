@@ -1,9 +1,9 @@
 //! Настраиваемые тексты бота: слоты, проверка разметки и подстановки.
-//! Без Telegram; к хранилищу обращаются только `render` и `active_motd`.
+//! Без Telegram: тексты читаются из `Store`, отправляют их вызывающие.
 
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{html_escape, Lang};
+use crate::i18n::{fmt_date, html_escape, no_end_date, Lang};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -348,7 +348,8 @@ fn validate_markup(s: &str) -> Result<String, TextError> {
     }
 }
 
-/// Видимые символы: без тегов, сущность = 1 символ, подстановка = её максимум.
+/// Видимая длина в единицах UTF-16 (так считает Telegram): без тегов,
+/// сущность = 1, подстановка = её максимум. Второе — есть ли видимый не пробел.
 fn visible(slot: Slot, html: &str, vars: bool) -> (usize, bool) {
     let mut count = 0;
     let mut any = false;
@@ -383,14 +384,14 @@ fn visible(slot: Slot, html: &str, vars: bool) -> (usize, bool) {
                 continue;
             }
         }
-        count += 1;
+        count += c.len_utf16();
         any |= !c.is_whitespace();
         i += c.len_utf8();
     }
     (count, any)
 }
 
-/// Видимая длина по худшему случаю подстановок.
+/// Видимая длина (в единицах UTF-16) по худшему случаю подстановок.
 pub fn worst_len(slot: Slot, html: &str) -> usize {
     visible(slot, html, true).0
 }
@@ -435,18 +436,26 @@ impl Vars<'_> {
         match v {
             Var::Service => escape_value(self.service),
             Var::Support => escape_value(self.support),
-            Var::Name => escape_value(
-                &self
-                    .name
-                    .unwrap_or_default()
-                    .chars()
-                    .take(Var::Name.max_len())
-                    .collect::<String>(),
-            ),
+            Var::Name => escape_value(truncate_utf16(
+                self.name.unwrap_or_default(),
+                Var::Name.max_len(),
+            )),
             Var::Limit => self.limit.map(|l| l.to_string()).unwrap_or_default(),
             Var::Date => escape_value(self.date.unwrap_or_default()),
         }
     }
+}
+
+/// Начало `s` не длиннее `max` единиц UTF-16, по границе символа.
+fn truncate_utf16(s: &str, max: usize) -> &str {
+    let mut units = 0;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            return &s[..i];
+        }
+    }
+    s
 }
 
 /// Подставляет значения за один проход (значения не пересканируются).
@@ -526,7 +535,30 @@ fn resolve(store: &Store, slot: Slot, want: Lang) -> Option<String> {
     pick(want, ru.as_deref(), en.as_deref()).map(|(t, _)| t.to_string())
 }
 
+/// Значения `{service}` и `{support}` для человека с языком `lang`, без
+/// экранирования (`fill` экранирует сам). В поддержке уже подставлено
+/// `{service}` — так её видят и в системных строках, и в предпросмотре.
+pub fn service_and_support(store: &Store, lang: Lang) -> (String, String) {
+    // Простые слоты хранятся уже экранированными: разворачиваем, чтобы
+    // символы экранировались ровно один раз.
+    let service = resolve(store, Slot::ServiceName, lang)
+        .map(|s| unescape(&s))
+        .unwrap_or_else(|| DEFAULT_SERVICE.to_string());
+    let support = resolve(store, Slot::Support, lang)
+        .map(|s| {
+            let v = Vars {
+                service: &service,
+                ..Default::default()
+            };
+            unescape(&fill(Slot::Support, &s, &v))
+        })
+        .unwrap_or_default();
+    (service, support)
+}
+
 /// Готовый к отправке HTML слота для человека с языком `lang` (с правилом пустого языка).
+/// `None` — слот не задан или после подстановок в нём нет видимого текста
+/// (пустое сообщение Telegram не примет; вызывающий берёт системный текст).
 pub fn render(
     store: &Store,
     slot: Slot,
@@ -536,14 +568,7 @@ pub fn render(
     date: Option<&str>,
 ) -> Option<String> {
     let html = resolve(store, slot, lang)?;
-    // Простые слоты хранятся уже экранированными, а `fill` экранирует значения сам:
-    // разворачиваем, чтобы символы экранировались ровно один раз.
-    let service = resolve(store, Slot::ServiceName, lang)
-        .map(|s| unescape(&s))
-        .unwrap_or_else(|| DEFAULT_SERVICE.to_string());
-    let support = resolve(store, Slot::Support, lang)
-        .map(|s| unescape(&s))
-        .unwrap_or_default();
+    let (service, support) = service_and_support(store, lang);
     let vars = Vars {
         service: &service,
         support: &support,
@@ -551,7 +576,22 @@ pub fn render(
         limit,
         date,
     };
-    Some(fill(slot, &html, &vars))
+    let out = fill(slot, &html, &vars);
+    visible(slot, &out, false).1.then_some(out)
+}
+
+/// Свои тексты владельца для системных сообщений: контакт поддержки и приписка
+/// о продлении (с подстановкой даты окончания доступа или слова «бессрочно»).
+/// Оба уже экранированный HTML; `None` — слот не задан.
+pub fn support_and_renew(
+    store: &Store,
+    lang: Lang,
+    expires_at: Option<i64>,
+) -> (Option<String>, Option<String>) {
+    let support = render(store, Slot::Support, lang, None, None, None);
+    let date = expires_at.map_or_else(|| no_end_date(lang), fmt_date);
+    let renew = render(store, Slot::RenewNote, lang, None, None, Some(&date));
+    (support, renew)
 }
 
 /// Объявление для зрителя: None, если не задано, истекло или не его аудитория.
@@ -1113,6 +1153,43 @@ mod tests {
     }
 
     #[test]
+    fn render_support_expands_nested_service() {
+        let s = store();
+        s.set_text(Slot::ServiceName, Lang::Ru, "Nord");
+        s.set_text(Slot::Support, Lang::Ru, "{service} help: @x");
+        s.set_text(Slot::Help, Lang::Ru, "<b>{support}</b>");
+        assert_eq!(
+            render(&s, Slot::Help, Lang::Ru, None, None, None).as_deref(),
+            Some("<b>Nord help: @x</b>")
+        );
+        // Экранирование — ровно один раз, в том числе у вложенного названия.
+        s.set_text(Slot::ServiceName, Lang::Ru, "A&amp;B");
+        s.set_text(Slot::Support, Lang::Ru, "{service} &lt;x&gt;");
+        assert_eq!(
+            render(&s, Slot::Help, Lang::Ru, None, None, None).as_deref(),
+            Some("<b>A&amp;B &lt;x&gt;</b>")
+        );
+    }
+
+    #[test]
+    fn render_empty_after_fill_is_none() {
+        let s = store();
+        s.set_text(Slot::Welcome, Lang::Ru, "<b>{support}</b> ");
+        assert_eq!(render(&s, Slot::Welcome, Lang::Ru, None, None, None), None);
+        s.set_text(Slot::Motd, Lang::Ru, "{support}");
+        assert_eq!(active_motd(&s, Lang::Ru, true, true, 0), None);
+        s.set_text(Slot::Support, Lang::Ru, "@x");
+        assert_eq!(
+            render(&s, Slot::Welcome, Lang::Ru, None, None, None).as_deref(),
+            Some("<b>@x</b> ")
+        );
+        assert_eq!(
+            active_motd(&s, Lang::Ru, true, true, 0).as_deref(),
+            Some("@x")
+        );
+    }
+
+    #[test]
     fn active_motd_respects_audience_and_expiry() {
         let s = store();
         s.set_text(Slot::Motd, Lang::Ru, "м");
@@ -1267,6 +1344,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(fill(Slot::Welcome, "{name}", &v).chars().count(), 64);
+        // Имя из эмодзи (по две единицы UTF-16) — не больше 64 единиц, по границе символа.
+        let emoji = "🔥".repeat(100);
+        let v = Vars {
+            name: Some(&emoji),
+            ..Default::default()
+        };
+        assert_eq!(fill(Slot::Welcome, "{name}", &v), "🔥".repeat(32));
+    }
+    #[test]
+    fn length_counts_utf16_units() {
+        assert_eq!(
+            normalize(Slot::ServiceName, &"🔥".repeat(20)),
+            Err(TextError::TooLong { len: 40, limit: 32 })
+        );
+        assert_eq!(worst_len(Slot::Welcome, "🔥{name}"), 66);
+        assert_eq!(worst_len(Slot::Help, "я&lt;"), 2);
     }
     #[test]
     fn pick_falls_back_to_other_language() {
