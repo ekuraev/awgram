@@ -11,6 +11,7 @@ use crate::auth::{resolve_role, Role};
 use crate::bot::menu;
 use crate::bot::network::{self, LongOpGuard};
 use crate::bot::render::{self, format_client_card, format_stats};
+use crate::bot::users;
 use crate::bot::State;
 use crate::config::Config;
 use crate::i18n::{self, Lang};
@@ -744,13 +745,16 @@ pub(super) async fn edit_or_send(
 }
 
 /// Экран правки срока: текущий срок (как на карточке клиента) и меню.
+#[allow(clippy::too_many_arguments)]
 async fn show_expiry_edit(
     bot: &Bot,
     chat: ChatId,
     msg_id: MessageId,
     vpn: &Vpn,
+    settings: &Store,
     role: &Role,
     lang: Lang,
+    uid: i64,
     name: &str,
 ) {
     match vpn.list_enriched().await {
@@ -773,7 +777,7 @@ async fn show_expiry_edit(
                     chat,
                     msg_id,
                     i18n::not_found(lang),
-                    home_menu(role, lang, &vpn.caps().await),
+                    home_menu(role, lang, &vpn.caps().await, settings, uid),
                 )
                 .await;
             }
@@ -784,7 +788,7 @@ async fn show_expiry_edit(
                 chat,
                 msg_id,
                 i18n::error_text(lang, &e),
-                home_menu(role, lang, &vpn.caps().await),
+                home_menu(role, lang, &vpn.caps().await, settings, uid),
             )
             .await;
         }
@@ -1068,15 +1072,22 @@ async fn show_routes(
 }
 
 /// Домашняя клавиатура по роли: владельцу — полное меню, групповому админу —
-/// его сокращённое (кнопка смены группы при нескольких группах).
+/// его сокращённое (кнопка смены группы при нескольких группах, «Мои
+/// конфиги» — если он ещё и пользователь), пользователю — одна кнопка к его
+/// конфигам: меню владельца он не видит никогда.
 pub fn home_menu(
     role: &Role,
     lang: Lang,
     caps: &crate::vpn::InstallerCaps,
+    settings: &Store,
+    uid: i64,
 ) -> InlineKeyboardMarkup {
     match role {
-        Role::GroupAdmin(groups) => menu::ga_main_menu(lang, groups.len() > 1),
-        _ => menu::main_menu(lang, caps),
+        Role::GroupAdmin(groups) => {
+            menu::ga_main_menu(lang, groups.len() > 1, settings.user(uid).is_some())
+        }
+        Role::User => menu::user_home_menu(lang),
+        Role::Owner | Role::Denied => menu::main_menu(lang, caps),
     }
 }
 
@@ -1131,13 +1142,15 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
     // Пользователь (самообслуживание) не входит в «доступно всем ролям»:
     // ему открыты только Menu/Lang/Unknown и свои конфиги (My*).
     let is_user = *role == Role::User;
-    // Свой конфиг: живой клиент, владелец которого — этот uid, и строка в users
-    // ещё есть. Чужие, ничьи и удалённые конфиги не проходят.
-    let owns =
-        |name: &str| settings.user(uid).is_some() && settings.client_owner(name) == Some(uid);
+    // Самообслуживание (все My*) — у кого есть строка в users, но не у
+    // владельца: ему его конфиги не нужны, у него есть всё.
+    let self_service = || !role.is_owner() && settings.user(uid).is_some();
+    // Свой конфиг: живой клиент, владелец которого — этот uid. Чужие, ничьи и
+    // удалённые конфиги не проходят.
+    let owns = |name: &str| self_service() && settings.client_owner(name) == Some(uid);
     match action {
         Menu | Lang(_) | Unknown => true,
-        MyConfigs | MyIssue => !role.is_owner() && settings.user(uid).is_some(),
+        MyConfigs | MyIssue => self_service(),
         MyCard(n) | MyRegenAsk(n) | MyRegenRun(n) | MyDeleteAsk(n) | MyDeleteRun(n) => owns(n),
         // Доступно всем аутентифицированным ролям. Шаги диалога создания
         // (срок, PSK, маршруты) — тоже: вход в диалог гейтится Add, а тот
@@ -1622,7 +1635,11 @@ async fn message_handler(
                     render::pad_width(&i18n::joined_group(lang, &gname)),
                 )
                 .parse_mode(ParseMode::Html)
-                .reply_markup(menu::ga_main_menu(lang, multi))
+                .reply_markup(menu::ga_main_menu(
+                    lang,
+                    multi,
+                    settings.user(uid).is_some(),
+                ))
                 .await?;
                 // Уведомить владельцев о новом админе.
                 for owner in &cfg.admin_ids {
@@ -1643,7 +1660,11 @@ async fn message_handler(
                     render::pad_width(&i18n::joined_group(lang, &gname)),
                 )
                 .parse_mode(ParseMode::Html)
-                .reply_markup(menu::ga_main_menu(lang, multi))
+                .reply_markup(menu::ga_main_menu(
+                    lang,
+                    multi,
+                    settings.user(uid).is_some(),
+                ))
                 .await?;
             }
             crate::store::InviteUse::Invalid => {
@@ -1665,31 +1686,42 @@ async fn message_handler(
         return Ok(());
     }
     let lang = settings.lang(uid);
+    if !role.is_owner() {
+        if let Some(from) = msg.from.as_ref() {
+            // Имя и @username в списке владельца — свежие (строки в users нет
+            // — UPDATE ничего не тронет).
+            settings.touch_user(uid, &from.full_name(), from.username.as_deref());
+        }
+    }
 
     let state = dialogue.get().await?.unwrap_or_default();
     // Пользователю доступны только свои диалоги: любой «чужой» state
     // (остался от прежней роли, например групповой админ → пользователь)
     // сбрасывается, а не исполняется — тексты владельца/GA ему закрыты.
-    if role == Role::User
-        && !matches!(
-            state,
-            State::Idle
-                | State::AwaitingMyLabel { .. }
-                | State::AwaitingUserLimit { .. }
-                | State::AwaitingUserExpiry { .. }
-                | State::AwaitingUserDefaultLimit { .. }
-                | State::AwaitingUserPick { .. }
-        )
-    {
+    if role == Role::User && !matches!(state, State::Idle | State::AwaitingMyLabel { .. }) {
         dialogue.update(State::Idle).await?;
         bot.send_message(msg.chat.id, session_expired_text(lang))
             .await?;
         return Ok(());
     }
     match state {
-        // Диалоги самообслуживания и управления пользователями — задачи 5–9.
-        State::AwaitingMyLabel { .. }
-        | State::AwaitingUserLimit { .. }
+        // Команда посреди ввода метки — выход из диалога на экран конфигов,
+        // а не попытка сделать из «/start» метку.
+        State::AwaitingMyLabel { .. } if msg.text().is_some_and(|t| t.starts_with('/')) => {
+            dialogue.update(State::Idle).await?;
+            users::show_my_configs(&bot, msg.chat.id, None, lang, &settings, uid).await;
+        }
+        State::AwaitingMyLabel { prompt } => {
+            let label = msg.text().unwrap_or_default();
+            match users::issue_config(&bot, msg.chat.id, prompt, &vpn, &settings, lang, uid, label)
+                .await
+            {
+                Some(prompt) => dialogue.update(State::AwaitingMyLabel { prompt }).await?,
+                None => dialogue.update(State::Idle).await?,
+            }
+        }
+        // Диалоги управления пользователями — задачи 6–9.
+        State::AwaitingUserLimit { .. }
         | State::AwaitingUserExpiry { .. }
         | State::AwaitingUserDefaultLimit { .. }
         | State::AwaitingUserPick { .. } => {
@@ -1736,7 +1768,7 @@ async fn message_handler(
                             let kb = if client_in_scope(&role, &settings, &valid) {
                                 menu::confirm_recreate(lang, &valid)
                             } else {
-                                home_menu(&role, lang, &vpn.caps().await)
+                                home_menu(&role, lang, &vpn.caps().await, &settings, uid)
                             };
                             edit_or_send(
                                 &bot,
@@ -1883,7 +1915,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -1994,7 +2026,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2042,7 +2074,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2077,7 +2109,7 @@ async fn message_handler(
                     msg.chat.id,
                     prompt,
                     i18n::access_denied(lang),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -2679,7 +2711,11 @@ async fn message_handler(
                                 msg.chat.id,
                                 render::pad_width(&i18n::ga_menu_title(lang, &gname)),
                             )
-                            .reply_markup(menu::ga_main_menu(lang, groups.len() > 1))
+                            .reply_markup(menu::ga_main_menu(
+                                lang,
+                                groups.len() > 1,
+                                settings.user(uid).is_some(),
+                            ))
                             .parse_mode(ParseMode::Html)
                             .await?;
                         }
@@ -2694,9 +2730,11 @@ async fn message_handler(
                             .await?;
                         }
                     },
-                    // Меню пользователя — задача 5; владельческое ему не показываем.
-                    Role::User => {}
-                    _ => {
+                    // Домашний экран пользователя — его конфиги.
+                    Role::User => {
+                        users::show_my_configs(&bot, msg.chat.id, None, lang, &settings, uid).await;
+                    }
+                    Role::Owner | Role::Denied => {
                         bot.send_message(msg.chat.id, render::pad_width(&i18n::menu_title(lang)))
                             .reply_markup(menu::main_menu(lang, &vpn.caps().await))
                             .parse_mode(ParseMode::Html)
@@ -2737,7 +2775,7 @@ async fn finish_add(
     group: Option<i64>,
     role: &Role,
 ) {
-    let home = home_menu(role, lang, &vpn.caps().await);
+    let home = home_menu(role, lang, &vpn.caps().await, settings, uid);
     let pid = progress(bot, chat, msg_id, i18n::creating(lang)).await;
     // Квота группы: проверка непосредственно перед созданием. Best-effort:
     // при двух конкурентных созданиях обе проверки могут пройти до add —
@@ -2958,7 +2996,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang, &vpn.caps().await),
+                    home_menu(role, lang, &vpn.caps().await, settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -3010,7 +3048,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang, &vpn.caps().await),
+                    home_menu(role, lang, &vpn.caps().await, settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -3042,7 +3080,7 @@ async fn apply_routes(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(role, lang, &vpn.caps().await),
+                    home_menu(role, lang, &vpn.caps().await, settings, uid),
                 )
                 .await;
                 dialogue.exit().await?;
@@ -3443,6 +3481,9 @@ async fn callback_handler(
         return Ok(());
     }
     let lang = settings.lang(uid);
+    if !role.is_owner() {
+        settings.touch_user(uid, &q.from.full_name(), q.from.username.as_deref());
+    }
 
     let data = q.data.clone().unwrap_or_default();
     let action = parse_callback(&data);
@@ -3473,7 +3514,11 @@ async fn callback_handler(
                             chat,
                             msg_id,
                             i18n::ga_menu_title(lang, &gname),
-                            menu::ga_main_menu(lang, groups.len() > 1),
+                            menu::ga_main_menu(
+                                lang,
+                                groups.len() > 1,
+                                settings.user(uid).is_some(),
+                            ),
                         )
                         .await;
                     }
@@ -3481,7 +3526,10 @@ async fn callback_handler(
                         show_group_select(&bot, chat, msg_id, lang, &settings, groups).await;
                     }
                 },
-                _ => {
+                Role::User => {
+                    users::show_my_configs(&bot, chat, Some(msg_id), lang, &settings, uid).await;
+                }
+                Role::Owner | Role::Denied => {
                     edit_or_send(
                         &bot,
                         chat,
@@ -3509,7 +3557,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::ga_menu_title(lang, &gname),
-                    menu::ga_main_menu(lang, groups.len() > 1),
+                    menu::ga_main_menu(lang, groups.len() > 1, settings.user(uid).is_some()),
                 )
                 .await;
             }
@@ -3536,7 +3584,7 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 role.is_owner(),
             )
             .await;
@@ -3563,7 +3611,7 @@ async fn callback_handler(
                 uid,
                 p,
                 scope,
-                home_menu(&role, lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 role.is_owner(),
             )
             .await;
@@ -3610,7 +3658,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         format_stats(lang, &clients, now, &summary, &top),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                 }
@@ -3620,7 +3668,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         i18n::error_text(lang, &e),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                 }
@@ -3657,7 +3705,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         i18n::not_found(lang),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                 }
@@ -3668,7 +3716,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::error_text(lang, &e),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
             }
@@ -3782,7 +3830,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::deleted(lang, &name),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
             }
@@ -3793,7 +3841,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     i18n::error_text(lang, &e),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
             }
@@ -3831,7 +3879,7 @@ async fn callback_handler(
                         chat,
                         pid,
                         text,
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                 }
@@ -3842,7 +3890,7 @@ async fn callback_handler(
                         chat,
                         pid,
                         i18n::error_text(lang, &e),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                 }
@@ -3912,7 +3960,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                     return Ok(());
@@ -3973,7 +4021,7 @@ async fn callback_handler(
                         chat,
                         msg_id,
                         session_expired_text(lang).to_string(),
-                        home_menu(&role, lang, &vpn.caps().await),
+                        home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                     )
                     .await;
                     return Ok(());
@@ -4045,7 +4093,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 return Ok(());
@@ -4082,7 +4130,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 return Ok(());
@@ -4112,7 +4160,7 @@ async fn callback_handler(
                     chat,
                     msg_id,
                     session_expired_text(lang).to_string(),
-                    home_menu(&role, lang, &vpn.caps().await),
+                    home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 )
                 .await;
                 return Ok(());
@@ -4354,7 +4402,7 @@ async fn callback_handler(
                 .await?;
         }
         Action::ExpiryEdit(name) => {
-            show_expiry_edit(&bot, chat, msg_id, &vpn, &role, lang, &name).await;
+            show_expiry_edit(&bot, chat, msg_id, &vpn, &settings, &role, lang, uid, &name).await;
         }
         Action::ExpirySetDays(name, d) => {
             let op = crate::vpn::ExpiryOp::Set(format!("{d}d"));
@@ -4501,20 +4549,35 @@ async fn callback_handler(
             )
             .await;
         }
-        Action::Lang(code) => {
-            if let Some(l) = i18n::parse_lang(&code) {
+        Action::Lang(code) => match i18n::parse_lang(&code) {
+            Some(l) => {
                 settings.set_lang(uid, l);
+                if role == Role::User {
+                    users::show_my_configs(&bot, chat, Some(msg_id), l, &settings, uid).await;
+                } else {
+                    edit_or_send(
+                        &bot,
+                        chat,
+                        msg_id,
+                        i18n::menu_title(l),
+                        home_menu(&role, l, &vpn.caps().await, &settings, uid),
+                    )
+                    .await;
+                }
             }
-            let lang = settings.lang(uid);
-            edit_or_send(
-                &bot,
-                chat,
-                msg_id,
-                i18n::menu_title(lang),
-                home_menu(&role, lang, &vpn.caps().await),
-            )
-            .await;
-        }
+            // «🌐 Язык» с экрана пользователя (`lang:pick`): тот же выбор,
+            // что при первом запуске.
+            None => {
+                edit_or_send(
+                    &bot,
+                    chat,
+                    msg_id,
+                    i18n::choose_language(),
+                    menu::language_select(),
+                )
+                .await;
+            }
+        },
         Action::SetLang(code) => {
             if let Some(l) = i18n::parse_lang(&code) {
                 settings.set_lang(uid, l);
@@ -4570,7 +4633,7 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 role.is_owner(),
             )
             .await;
@@ -5401,7 +5464,7 @@ async fn callback_handler(
                 uid,
                 0,
                 scope,
-                home_menu(&role, lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
                 role.is_owner(),
             )
             .await;
@@ -5488,15 +5551,49 @@ async fn callback_handler(
         Action::NetExitRun(ip) => {
             network::start(net_ctx(), msg_id, &long_op, network::NetOp::ExitIp(ip)).await;
         }
-        // Экраны самообслуживания и управления пользователями — задачи 5–9.
-        Action::MyConfigs
-        | Action::MyIssue
-        | Action::MyCard(_)
-        | Action::MyRegenAsk(_)
-        | Action::MyRegenRun(_)
-        | Action::MyDeleteAsk(_)
-        | Action::MyDeleteRun(_)
-        | Action::Users
+        // --- «Мои конфиги» (владение и роль проверены в authorize) ---
+        Action::MyConfigs => {
+            dialogue.update(State::Idle).await?;
+            users::show_my_configs(&bot, chat, Some(msg_id), lang, &settings, uid).await;
+        }
+        Action::MyIssue => {
+            if users::ask_label(&bot, chat, msg_id, lang, &settings, uid).await {
+                dialogue
+                    .update(State::AwaitingMyLabel { prompt: msg_id })
+                    .await?;
+            }
+        }
+        Action::MyCard(name) => {
+            users::show_my_card(&bot, chat, msg_id, &vpn, &settings, lang, &name).await;
+        }
+        Action::MyRegenAsk(name) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::my_confirm_regen(lang, &name),
+                menu::my_confirm_menu(lang, &format!("my:rg:{name}"), &format!("my:c:{name}")),
+            )
+            .await;
+        }
+        Action::MyRegenRun(name) => {
+            users::regen_own(&bot, chat, msg_id, &vpn, &settings, lang, uid, &name).await;
+        }
+        Action::MyDeleteAsk(name) => {
+            edit_or_send(
+                &bot,
+                chat,
+                msg_id,
+                i18n::my_confirm_delete(lang, &name),
+                menu::my_confirm_menu(lang, &format!("my:dg:{name}"), &format!("my:c:{name}")),
+            )
+            .await;
+        }
+        Action::MyDeleteRun(name) => {
+            users::delete_own(&bot, chat, msg_id, &vpn, &settings, lang, uid, &name).await;
+        }
+        // Экраны управления пользователями — задачи 6–9.
+        Action::Users
         | Action::UsersPage(_)
         | Action::UserCard(_)
         | Action::UserConfigs(_)
@@ -5524,7 +5621,7 @@ async fn callback_handler(
                 chat,
                 msg_id,
                 unknown_action_text(lang).to_string(),
-                home_menu(&role, lang, &vpn.caps().await),
+                home_menu(&role, lang, &vpn.caps().await, &settings, uid),
             )
             .await;
         }
@@ -5616,8 +5713,9 @@ mod tests {
             exit_ip: true,
             carriers: vec!["mts".into()],
         };
+        let store = Store::open_in_memory();
         for lang in [Lang::Ru, Lang::En] {
-            let kb = home_menu(&Role::GroupAdmin(vec![1, 2]), lang, &caps);
+            let kb = home_menu(&Role::GroupAdmin(vec![1, 2]), lang, &caps, &store, 7);
             let data: Vec<String> = kb
                 .inline_keyboard
                 .iter()
@@ -5630,11 +5728,37 @@ mod tests {
             assert!(!data.is_empty());
             assert!(!data.contains(&"net".to_string()));
         }
-        let owner = home_menu(&Role::Owner, Lang::Ru, &caps);
+        let owner = home_menu(&Role::Owner, Lang::Ru, &caps, &store, 1);
         assert!(owner.inline_keyboard.iter().flatten().any(|b| matches!(
             &b.kind,
             teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d == "net"
         )));
+    }
+
+    /// Пользователю — никогда меню владельца: только кнопка к его конфигам.
+    /// Групповой админ со строкой в users получает её в своём меню.
+    #[test]
+    fn home_menu_for_user_is_my_configs_only() {
+        let caps = crate::vpn::InstallerCaps::default();
+        let store = Store::open_in_memory();
+        store.add_user(42, "Ann", None, 1, 10);
+        let data = |kb: InlineKeyboardMarkup| -> Vec<String> {
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .filter_map(|b| match &b.kind {
+                    teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            data(home_menu(&Role::User, Lang::Ru, &caps, &store, 42)),
+            vec!["my"]
+        );
+        let ga = Role::GroupAdmin(vec![1]);
+        assert!(data(home_menu(&ga, Lang::Ru, &caps, &store, 42)).contains(&"my".to_string()));
+        assert!(!data(home_menu(&ga, Lang::Ru, &caps, &store, 43)).contains(&"my".to_string()));
     }
 
     #[test]
@@ -6274,7 +6398,14 @@ mod tests {
             menu::confirm_group_delete_clients_menu(Lang::Ru, 1),
             menu::confirm_group_regen_menu(Lang::Ru, 1),
             menu::group_select_menu(Lang::Ru, &[sample_group()]),
-            menu::ga_main_menu(Lang::Ru, true),
+            menu::ga_main_menu(Lang::Ru, true, true),
+            menu::user_home_menu(Lang::Ru),
+            menu::my_configs_menu(Lang::Ru, &["k7q-phone".to_string()], true, true),
+            menu::my_config_card_menu(Lang::Ru, "k7q-phone"),
+            menu::my_confirm_menu(Lang::Ru, "my:rg:k7q-phone", "my:c:k7q-phone"),
+            menu::my_confirm_menu(Lang::Ru, "my:dg:k7q-phone", "my:c:k7q-phone"),
+            menu::my_back_menu(Lang::Ru),
+            menu::my_expired_menu(Lang::Ru, true),
             menu::move_client_menu(Lang::Ru, "alice", &[sample_group()]),
             menu::group_scope_menu(Lang::Ru, &[sample_group()], ListScope::Group(1)),
             menu::clients_empty_menu(
@@ -6600,6 +6731,11 @@ mod tests {
         let owner = Role::Owner;
         let ga = Role::GroupAdmin(vec![ga_group]);
         let denied = Role::Denied;
+        // 999 — настоящий пользователь, и «mine» — его живой конфиг: общая
+        // таблица проверяет реального пользователя, а не uid без строки в
+        // users, и на «своём» клиенте ему всё равно открыты только My*.
+        store.add_user(999, "Ann", None, 1, 10);
+        store.set_client_owner("mine", Some(999), 10);
         let k = crate::backup::Key::Bundle("T".into());
         let ik = crate::backup::Key::Installer("T".into());
 
@@ -6828,9 +6964,22 @@ mod tests {
                 !authorize(action, &denied, &store, 999),
                 "denied: {action:?}"
             );
-            // Пользователь без доступа к My*: общая таблица ничего не даёт
-            // сверх Menu/Lang/Unknown (My* — в отдельном тесте по владению).
-            let user_ok = matches!(action, Action::Menu | Action::Lang(_) | Action::Unknown);
+            // Пользователь: сверх Menu/Lang/Unknown — только My* (все строки
+            // My* в таблице — над его «mine»), ничего владельческого и
+            // группового даже над собственным конфигом.
+            let user_ok = matches!(
+                action,
+                Action::Menu
+                    | Action::Lang(_)
+                    | Action::Unknown
+                    | Action::MyConfigs
+                    | Action::MyIssue
+                    | Action::MyCard(_)
+                    | Action::MyRegenAsk(_)
+                    | Action::MyRegenRun(_)
+                    | Action::MyDeleteAsk(_)
+                    | Action::MyDeleteRun(_)
+            );
             assert_eq!(
                 authorize(action, &Role::User, &store, 999),
                 user_ok,
@@ -7057,6 +7206,27 @@ mod tests {
         ));
         // Владельцу строки в users не бывает: My* закрыты.
         assert!(!authorize(&Action::MyConfigs, &Role::Owner, &store, 1));
+    }
+
+    /// Владельцу не открыт ни один My*, даже если у него (например, после
+    /// смены конфигурации) есть строка в users и живой свой конфиг.
+    #[test]
+    fn owner_gets_no_my_actions_even_with_user_row() {
+        let store = users_store();
+        store.add_user(1, "Owner", None, 1, 10);
+        store.set_client_owner("own-cfg", Some(1), 10);
+        let n = "own-cfg";
+        for a in [
+            Action::MyConfigs,
+            Action::MyIssue,
+            Action::MyCard(n.into()),
+            Action::MyRegenAsk(n.into()),
+            Action::MyRegenRun(n.into()),
+            Action::MyDeleteAsk(n.into()),
+            Action::MyDeleteRun(n.into()),
+        ] {
+            assert!(!authorize(&a, &Role::Owner, &store, 1), "owner: {a:?}");
+        }
     }
 
     #[test]

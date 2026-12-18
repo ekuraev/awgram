@@ -299,6 +299,38 @@ impl Store {
         .flatten()
     }
 
+    /// Есть ли живая строка клиента с таким именем (чей бы он ни был).
+    pub fn client_live(&self, name: &str) -> bool {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clients WHERE name=?1 AND removed_at IS NULL)",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .map(|v| v > 0)
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, client = name, "не удалось проверить имя клиента");
+            false
+        })
+    }
+
+    /// Когда живой клиент впервые появился в реестре.
+    pub fn client_first_seen(&self, name: &str) -> Option<i64> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT first_seen FROM clients WHERE name=?1 AND removed_at IS NULL",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, client = name, "не удалось прочитать дату клиента");
+            None
+        })
+    }
+
     pub fn user_client_names(&self, user_id: i64) -> Vec<String> {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
@@ -493,6 +525,20 @@ mod tests {
         assert_eq!(s.client_owner("a"), Some(10));
         s.set_client_owner("a", None, 300);
         assert_eq!(s.client_owner("a"), None);
+    }
+
+    #[test]
+    fn client_live_and_first_seen() {
+        let s = Store::open_in_memory();
+        assert!(!s.client_live("a"));
+        assert_eq!(s.client_first_seen("a"), None);
+        // живая строка без владельца тоже занимает имя
+        s.set_client_owner("a", None, 100);
+        assert!(s.client_live("a"));
+        assert_eq!(s.client_first_seen("a"), Some(100));
+        s.mark_client_removed("a", 200);
+        assert!(!s.client_live("a"));
+        assert_eq!(s.client_first_seen("a"), None);
     }
 
     #[test]

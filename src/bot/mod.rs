@@ -2,6 +2,7 @@ pub mod handlers;
 pub mod menu;
 pub mod network;
 pub mod render;
+pub mod users;
 
 use teloxide::types::MessageId;
 

@@ -3060,9 +3060,194 @@ pub fn exit_ip_result(lang: Lang, out: &crate::vpn::wire::ExitIpOut) -> String {
     }
 }
 
+// --- экран пользователя «Мои конфиги» ---
+/// Локальная дата `дд.мм.гггг` (без времени) — срок доступа, дата создания.
+pub fn fmt_date(epoch: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(epoch, 0)
+        .single()
+        .map(|d| d.format("%d.%m.%Y").to_string())
+        .unwrap_or_else(|| epoch.to_string())
+}
+pub fn btn_my_configs(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🔑 Мои конфиги",
+        Lang::En => "🔑 My configs",
+    }
+    .to_string()
+}
+pub fn btn_my_issue(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "➕ Выпустить конфиг",
+        Lang::En => "➕ Issue a config",
+    }
+    .to_string()
+}
+pub fn btn_language(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🌐 Язык",
+        Lang::En => "🌐 Language",
+    }
+    .to_string()
+}
+pub fn btn_my_delete(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "🗑 Удалить",
+        Lang::En => "🗑 Delete",
+    }
+    .to_string()
+}
+pub fn btn_my_yes(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "✅ Да",
+        Lang::En => "✅ Yes",
+    }
+    .to_string()
+}
+pub fn my_configs_title(lang: Lang, used: i64, limit: i64) -> String {
+    match lang {
+        Lang::Ru => format!("🔑 <b>Мои конфиги</b> — {used} из {limit}"),
+        Lang::En => format!("🔑 <b>My configs</b> — {used} of {limit}"),
+    }
+}
+/// Строка срока доступа: `None` — бессрочно.
+pub fn my_access_line(lang: Lang, expires_at: Option<i64>) -> String {
+    match (lang, expires_at) {
+        (Lang::Ru, Some(t)) => format!("Доступ до {}", fmt_date(t)),
+        (Lang::En, Some(t)) => format!("Access until {}", fmt_date(t)),
+        (Lang::Ru, None) => "Доступ бессрочный".to_string(),
+        (Lang::En, None) => "Access without an end date".to_string(),
+    }
+}
+pub fn my_limit_reached(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "Лимит исчерпан — удалите ненужный конфиг или обратитесь к администратору.",
+        Lang::En => {
+            "Limit reached — delete a config you no longer need or contact the administrator."
+        }
+    }
+    .to_string()
+}
+pub fn my_expired(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "⛔ Срок доступа истёк, обратитесь к администратору.",
+        Lang::En => "⛔ Your access has expired, contact the administrator.",
+    }
+    .to_string()
+}
+pub fn my_ask_label(lang: Lang, max: usize) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "Введите метку нового конфига — например «phone» или «laptop».\n\
+             Латинские буквы, цифры, «-» и «_», до {max} символов."
+        ),
+        Lang::En => format!(
+            "Enter a label for the new config — for example \"phone\" or \"laptop\".\n\
+             Latin letters, digits, \"-\" and \"_\", up to {max} characters."
+        ),
+    }
+}
+pub fn my_bad_label(lang: Lang, max: usize) -> String {
+    match lang {
+        Lang::Ru => format!(
+            "Такая метка не подходит. Введите другую — например «phone» или «laptop» \
+             (латиница, цифры, «-» и «_», до {max} символов)."
+        ),
+        Lang::En => format!(
+            "This label won't do. Enter another one — for example \"phone\" or \"laptop\" \
+             (Latin letters, digits, \"-\" and \"_\", up to {max} characters)."
+        ),
+    }
+}
+pub fn my_label_taken(lang: Lang) -> String {
+    match lang {
+        Lang::Ru => "Такая метка уже занята — введите другую.",
+        Lang::En => "This label is already taken — enter another one.",
+    }
+    .to_string()
+}
+pub fn my_issued(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("✅ Конфиг <b>{n}</b> выпущен."),
+        Lang::En => format!("✅ Config <b>{n}</b> issued."),
+    }
+}
+pub fn my_regenerated(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("✅ Конфиг <b>{n}</b> перевыпущен — импортируйте новый файл."),
+        Lang::En => format!("✅ Config <b>{n}</b> reissued — import the new file."),
+    }
+}
+pub fn my_deleted(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("🗑 Конфиг <b>{n}</b> удалён."),
+        Lang::En => format!("🗑 Config <b>{n}</b> deleted."),
+    }
+}
+/// Карточка своего конфига. Строки даты создания и последнего подключения —
+/// только если они известны.
+pub fn my_card(lang: Lang, name: &str, created: Option<i64>, last: Option<&str>) -> String {
+    let mut lines = vec![format!("📱 <b>{}</b>", html_escape(name))];
+    if let Some(t) = created {
+        lines.push(match lang {
+            Lang::Ru => format!("Создан: {}", fmt_date(t)),
+            Lang::En => format!("Created: {}", fmt_date(t)),
+        });
+    }
+    if let Some(l) = last {
+        lines.push(match lang {
+            Lang::Ru => format!("Последнее подключение: {l}"),
+            Lang::En => format!("Last connection: {l}"),
+        });
+    }
+    lines.join("\n")
+}
+pub fn my_confirm_regen(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!(
+            "Перевыпустить <b>{n}</b>?\nСтарый файл перестанет работать — \
+             после перевыпуска импортируйте новый."
+        ),
+        Lang::En => format!(
+            "Reissue <b>{n}</b>?\nThe old file will stop working — \
+             import the new one afterwards."
+        ),
+    }
+}
+pub fn my_confirm_delete(lang: Lang, name: &str) -> String {
+    let n = html_escape(name);
+    match lang {
+        Lang::Ru => format!("Удалить <b>{n}</b>? Подключиться с ним больше не получится."),
+        Lang::En => format!("Delete <b>{n}</b>? It will no longer connect."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn my_texts_escape_names_and_skip_unknown_lines() {
+        for lang in [Lang::Ru, Lang::En] {
+            assert!(my_confirm_regen(lang, "a<b").contains("a&lt;b"));
+            assert!(my_confirm_delete(lang, "a<b").contains("a&lt;b"));
+            assert!(my_issued(lang, "a<b").contains("a&lt;b"));
+            let bare = my_card(lang, "a<b", None, None);
+            assert_eq!(bare.lines().count(), 1, "{bare}");
+            assert!(bare.contains("a&lt;b"));
+            assert_eq!(
+                my_card(lang, "x", Some(0), Some("5 min")).lines().count(),
+                3
+            );
+        }
+        assert!(my_confirm_regen(Lang::Ru, "x").contains("перестанет работать"));
+        assert!(my_access_line(Lang::Ru, None).contains("бессрочный"));
+    }
 
     #[test]
     fn expiry_texts_escape_name_and_show_current() {

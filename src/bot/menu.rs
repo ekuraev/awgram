@@ -197,8 +197,8 @@ pub fn group_select_menu(lang: Lang, groups: &[crate::store::GroupRow]) -> Inlin
 }
 
 /// Меню группового админа: список/добавить/статистика группы; смена группы —
-/// только если групп несколько.
-pub fn ga_main_menu(lang: Lang, multi: bool) -> InlineKeyboardMarkup {
+/// только если групп несколько; «Мои конфиги» — если он ещё и пользователь.
+pub fn ga_main_menu(lang: Lang, multi: bool, is_user: bool) -> InlineKeyboardMarkup {
     let mut rows = vec![
         vec![cb(&i18n::btn_clients(lang), "list")],
         vec![cb(&i18n::btn_add(lang), "add")],
@@ -207,7 +207,73 @@ pub fn ga_main_menu(lang: Lang, multi: bool) -> InlineKeyboardMarkup {
     if multi {
         rows.push(vec![cb(&i18n::btn_switch_group(lang), "g:selmenu")]);
     }
+    if is_user {
+        rows.push(vec![cb(&i18n::btn_my_configs(lang), "my")]);
+    }
     InlineKeyboardMarkup::new(rows)
+}
+
+/// Клавиатура-«домой» пользователя для мест, где нужна просто клавиатура:
+/// его домашний экран — «Мои конфиги».
+pub fn user_home_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_my_configs(lang), "my")]])
+}
+
+/// Экран «Мои конфиги»: по кнопке на конфиг, «Выпустить» — только когда
+/// выпуск разрешён, выбор языка; «Назад» в меню — групповому админу (`ga`),
+/// у пользователя этот экран и есть домашний.
+pub fn my_configs_menu(
+    lang: Lang,
+    names: &[String],
+    can_issue: bool,
+    ga: bool,
+) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = names
+        .iter()
+        .map(|n| vec![cb(&format!("📱 {n}"), &format!("my:c:{n}"))])
+        .collect();
+    if can_issue {
+        rows.push(vec![cb(&i18n::btn_my_issue(lang), "my:new")]);
+    }
+    rows.push(vec![cb(&i18n::btn_language(lang), "lang:pick")]);
+    if ga {
+        rows.push(vec![cb(&i18n::btn_back(lang), "menu")]);
+    }
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Экран истёкшего доступа: кнопок нет, групповому админу — «Назад» в меню.
+pub fn my_expired_menu(lang: Lang, ga: bool) -> InlineKeyboardMarkup {
+    let rows = if ga {
+        vec![vec![cb(&i18n::btn_back(lang), "menu")]]
+    } else {
+        Vec::new()
+    };
+    InlineKeyboardMarkup::new(rows)
+}
+
+/// Карточка своего конфига: перевыпуск и удаление (оба — с подтверждением).
+pub fn my_config_card_menu(lang: Lang, name: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            cb(&i18n::btn_regen(lang), &format!("my:r:{name}")),
+            cb(&i18n::btn_my_delete(lang), &format!("my:d:{name}")),
+        ],
+        vec![cb(&i18n::btn_history_back(lang), "my")],
+    ])
+}
+
+/// Подтверждение действия над своим конфигом.
+pub fn my_confirm_menu(lang: Lang, yes_cb: &str, back_cb: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![cb(&i18n::btn_my_yes(lang), yes_cb)],
+        vec![cb(&i18n::btn_history_back(lang), back_cb)],
+    ])
+}
+
+/// Одна кнопка «Назад» к «Моим конфигам» (ввод метки, ошибки).
+pub fn my_back_menu(lang: Lang) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![cb(&i18n::btn_history_back(lang), "my")]])
 }
 
 pub fn move_client_menu(
@@ -2132,8 +2198,49 @@ mod tests {
 
     #[test]
     fn ga_menu_switch_only_when_multi() {
-        assert!(format!("{:?}", ga_main_menu(Lang::Ru, true)).contains("g:selmenu"));
-        assert!(!format!("{:?}", ga_main_menu(Lang::Ru, false)).contains("g:selmenu"));
+        assert!(format!("{:?}", ga_main_menu(Lang::Ru, true, false)).contains("g:selmenu"));
+        assert!(!format!("{:?}", ga_main_menu(Lang::Ru, false, false)).contains("g:selmenu"));
+    }
+
+    #[test]
+    fn my_configs_menu_hides_issue_when_blocked() {
+        let names = vec!["k7q-phone".to_string()];
+        let blocked = all_callback_data(&my_configs_menu(Lang::Ru, &names, false, false));
+        assert!(!blocked.contains(&"my:new".to_string()), "{blocked:?}");
+        assert!(
+            blocked.contains(&"my:c:k7q-phone".to_string()),
+            "{blocked:?}"
+        );
+        // пользователю «Назад» не нужен: это его домашний экран
+        assert!(!blocked.contains(&"menu".to_string()), "{blocked:?}");
+        let open = all_callback_data(&my_configs_menu(Lang::Ru, &names, true, true));
+        assert!(open.contains(&"my:new".to_string()), "{open:?}");
+        // групповой админ возвращается в своё меню
+        assert!(open.contains(&"menu".to_string()), "{open:?}");
+    }
+
+    #[test]
+    fn ga_menu_shows_my_configs_only_for_users() {
+        for multi in [false, true] {
+            assert!(
+                all_callback_data(&ga_main_menu(Lang::Ru, multi, true)).contains(&"my".to_string())
+            );
+            assert!(!all_callback_data(&ga_main_menu(Lang::Ru, multi, false))
+                .contains(&"my".to_string()));
+        }
+    }
+
+    #[test]
+    fn my_card_and_confirm_menus() {
+        let card = all_callback_data(&my_config_card_menu(Lang::En, "k7q-phone"));
+        assert_eq!(card, vec!["my:r:k7q-phone", "my:d:k7q-phone", "my"]);
+        let c = all_callback_data(&my_confirm_menu(
+            Lang::Ru,
+            "my:rg:k7q-phone",
+            "my:c:k7q-phone",
+        ));
+        assert_eq!(c, vec!["my:rg:k7q-phone", "my:c:k7q-phone"]);
+        assert_eq!(all_callback_data(&user_home_menu(Lang::Ru)), vec!["my"]);
     }
 
     #[test]
@@ -2314,7 +2421,9 @@ mod tests {
         assert!(has_net(&net_caps(false, true, false)));
         assert!(has_net(&net_caps(false, false, true)));
         // У группового админа своё меню — без «Сети» при любых caps.
-        assert!(!all_callback_data(&ga_main_menu(Lang::Ru, true)).contains(&"net".to_string()));
+        assert!(
+            !all_callback_data(&ga_main_menu(Lang::Ru, true, true)).contains(&"net".to_string())
+        );
     }
 
     #[test]
