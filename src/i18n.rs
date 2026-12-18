@@ -29,11 +29,17 @@ pub fn html_escape(s: &str) -> String {
 }
 
 use crate::error::Error;
+use crate::texts::LangMode;
 use crate::vpn::validate::RouteMode;
 
 // --- экран выбора языка (без lang: показывает оба варианта) ---
-pub fn choose_language() -> String {
-    "🌐 Выберите язык / Choose language:".to_string()
+pub fn choose_language(mode: LangMode) -> String {
+    match mode {
+        LangMode::Both => "🌐 Выберите язык / Choose language:",
+        LangMode::Ru => "🌐 Выберите язык:",
+        LangMode::En => "🌐 Choose language:",
+    }
+    .to_string()
 }
 
 // --- меню ---
@@ -114,8 +120,15 @@ pub fn access_denied(lang: Lang) -> String {
 /// в чат, откуда пришёл апдейт — авторизация же идёт по user_id, поэтому в
 /// группе секреты могут утечь всем участникам. Строка билингвальна, т.к. язык
 /// пользователя на этом этапе может быть ещё не определён (не-админ/новый чат).
-pub fn private_only() -> String {
-    "🔒 Бот работает только в личном чате. / Bot works only in a private chat.".to_string()
+pub fn private_only(mode: LangMode) -> String {
+    match mode {
+        LangMode::Both => {
+            "🔒 Бот работает только в личном чате. / Bot works only in a private chat."
+        }
+        LangMode::Ru => "🔒 Бот работает только в личном чате.",
+        LangMode::En => "🔒 Bot works only in a private chat.",
+    }
+    .to_string()
 }
 
 // --- add-диалог ---
@@ -732,6 +745,18 @@ pub fn btn_lang_ru(lang: Lang) -> String {
 pub fn btn_lang_en(lang: Lang) -> String {
     let _ = lang;
     "🇬🇧 English".to_string()
+}
+/// Кнопка переключателя языков: показывает текущий режим, нажатие — следующий.
+pub fn btn_lang_mode(lang: Lang, mode: LangMode) -> String {
+    match (lang, mode) {
+        (Lang::Ru, LangMode::Both) => "🌐 Языки: оба",
+        (Lang::Ru, LangMode::Ru) => "🌐 Языки: только ru",
+        (Lang::Ru, LangMode::En) => "🌐 Языки: только en",
+        (Lang::En, LangMode::Both) => "🌐 Languages: both",
+        (Lang::En, LangMode::Ru) => "🌐 Languages: ru only",
+        (Lang::En, LangMode::En) => "🌐 Languages: en only",
+    }
+    .to_string()
 }
 pub fn btn_psk_toggle(lang: Lang, on: bool) -> String {
     match (lang, on) {
@@ -3920,13 +3945,36 @@ mod tests {
     }
 
     #[test]
-    fn private_only_mentions_both_languages() {
-        // Строка билингвальна (язык может быть ещё не определён), поэтому
-        // проверяем оба маркера, а не полагаемся на конкретный Lang.
-        let text = private_only();
-        assert!(!text.is_empty());
-        assert!(text.contains("личном"));
-        assert!(text.contains("private"));
+    fn private_only_follows_mode() {
+        use crate::texts::LangMode;
+        // Строка билингвальна в режиме Both (язык может быть ещё не определён).
+        let both = private_only(LangMode::Both);
+        assert!(both.contains(" / "));
+        assert!(both.contains("личном"));
+        assert!(both.contains("private"));
+        assert!(!private_only(LangMode::Ru).contains("private chat"));
+        assert!(!private_only(LangMode::En).contains("личном"));
+        assert!(!private_only(LangMode::Ru).is_empty());
+        assert!(!private_only(LangMode::En).is_empty());
+    }
+
+    #[test]
+    fn choose_language_follows_mode() {
+        use crate::texts::LangMode;
+        assert!(choose_language(LangMode::Both).contains(" / "));
+        assert!(!choose_language(LangMode::Ru).contains("Choose"));
+        assert!(!choose_language(LangMode::En).contains("Выберите"));
+    }
+
+    #[test]
+    fn btn_lang_mode_nonempty_and_distinct() {
+        use crate::texts::LangMode;
+        for lang in [Lang::Ru, Lang::En] {
+            let a = btn_lang_mode(lang, LangMode::Both);
+            let b = btn_lang_mode(lang, LangMode::Ru);
+            let c = btn_lang_mode(lang, LangMode::En);
+            assert!(!a.is_empty() && a != b && b != c && a != c);
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::bot::State;
 use crate::config::Config;
 use crate::i18n::{self, Lang};
 use crate::store::{EventKind, ListScope, Store};
+use crate::texts::LangMode;
 use crate::vpn::Vpn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,7 @@ pub enum Action {
     SetLang(String), // "ru" | "en" — смена языка из экрана настроек
     SetPsk(bool),
     SetSlug(bool),
+    LangModeCycle,
     AddPsk(bool),
     Backup,
     BackupNew,
@@ -412,6 +414,8 @@ fn parse_callback(data: &str) -> Action {
                 // Must be checked before the general "lang:" prefix — same reason
                 // as delyes:/del: above ("set:lang:ru" also starts with "set:").
                 Action::SetLang(v.to_string())
+            } else if data == "set:langmode" {
+                Action::LangModeCycle
             } else if let Some(v) = data.strip_prefix("set:psk:") {
                 Action::SetPsk(v == "on")
             } else if let Some(v) = data.strip_prefix("set:slug:") {
@@ -1204,6 +1208,7 @@ fn authorize(action: &Action, role: &Role, settings: &Store, uid: i64) -> bool {
         | SetLang(_)
         | SetPsk(_)
         | SetSlug(_)
+        | LangModeCycle
         | SetConf(_)
         | SetQr(_)
         | SetLink(_)
@@ -1393,9 +1398,30 @@ async fn show_settings(bot: &Bot, chat: ChatId, msg_id: MessageId, lang: Lang, s
             settings.deliver_qr(),
             settings.deliver_link(),
             settings.user_max_default(),
+            settings.lang_mode(),
         ),
     )
     .await;
+}
+
+/// Сохраняет выбор языка пользователем. В принудительном режиме (`forced`)
+/// язык один на всех: выбор игнорируется, сохранённый язык не трогаем.
+/// Возвращает, был ли выбор записан.
+fn apply_lang_choice(store: &Store, uid: i64, l: Lang) -> bool {
+    if store.lang_mode().forced().is_some() {
+        return false;
+    }
+    store.set_lang(uid, l);
+    true
+}
+
+/// Код режима языков для детали события журнала.
+fn lang_mode_code(m: LangMode) -> &'static str {
+    match m {
+        LangMode::Both => "both",
+        LangMode::Ru => "ru",
+        LangMode::En => "en",
+    }
 }
 
 /// Перерисовывает карточку группы: заголовок и клавиатура из одного чтения БД.
@@ -1638,7 +1664,8 @@ async fn message_handler(
         // Бот доставляет секреты (конфиги, QR, ссылки, бэкапы, диагностику) в чат
         // апдейта, а авторизует по user_id — в группе это грозит утечкой всем
         // участникам. Отклоняем до auth-гейта, чтобы вообще не трогать VPN/settings.
-        bot.send_message(msg.chat.id, i18n::private_only()).await?;
+        bot.send_message(msg.chat.id, i18n::private_only(settings.lang_mode()))
+            .await?;
         return Ok(());
     }
 
@@ -2922,7 +2949,7 @@ async fn message_handler(
             if !settings.has_lang(uid) {
                 // Язык-гейт: пользователь ещё не выбрал язык — показать выбор
                 // без parse_mode (choose_language() не содержит HTML-разметки).
-                bot.send_message(msg.chat.id, i18n::choose_language())
+                bot.send_message(msg.chat.id, i18n::choose_language(settings.lang_mode()))
                     .reply_markup(menu::language_select())
                     .await?;
             } else {
@@ -4836,7 +4863,9 @@ async fn callback_handler(
         }
         Action::Lang(code) => match i18n::parse_lang(&code) {
             Some(l) => {
-                settings.set_lang(uid, l);
+                apply_lang_choice(&settings, uid, l);
+                // Язык берём из стора: в принудительном режиме он не равен l.
+                let l = settings.lang(uid);
                 if role == Role::User {
                     users::show_my_configs(&bot, chat, Some(msg_id), l, &settings, uid).await;
                 } else {
@@ -4857,7 +4886,7 @@ async fn callback_handler(
                     &bot,
                     chat,
                     msg_id,
-                    i18n::choose_language(),
+                    i18n::choose_language(settings.lang_mode()),
                     menu::language_select(),
                 )
                 .await;
@@ -4865,7 +4894,7 @@ async fn callback_handler(
         },
         Action::SetLang(code) => {
             if let Some(l) = i18n::parse_lang(&code) {
-                settings.set_lang(uid, l);
+                apply_lang_choice(&settings, uid, l);
             }
             let lang = settings.lang(uid);
             show_settings(&bot, chat, msg_id, lang, &settings).await;
@@ -4876,6 +4905,21 @@ async fn callback_handler(
         }
         Action::SetSlug(on) => {
             settings.set_name_slug(on);
+            show_settings(&bot, chat, msg_id, lang, &settings).await;
+        }
+        Action::LangModeCycle => {
+            let next = settings.lang_mode().next();
+            if settings.set_lang_mode(next) {
+                settings.log_event(
+                    now_epoch(),
+                    EventKind::LangModeSet,
+                    None,
+                    Some(uid),
+                    Some(lang_mode_code(next)),
+                );
+            }
+            // Язык владельца мог смениться (принудительный режим) — читаем заново.
+            let lang = settings.lang(uid);
             show_settings(&bot, chat, msg_id, lang, &settings).await;
         }
         Action::SetConf(on) => {
@@ -6175,6 +6219,22 @@ pub fn schema() -> teloxide::dispatching::UpdateHandler<Box<dyn std::error::Erro
 #[cfg(test)]
 mod tests {
     #[test]
+    fn lang_button_ignored_in_single_mode() {
+        use crate::texts::LangMode;
+        let store = Store::open_in_memory();
+        let uid = 7;
+        assert!(apply_lang_choice(&store, uid, Lang::Ru));
+        store.set_lang_mode(LangMode::En);
+        assert!(!apply_lang_choice(&store, uid, Lang::Ru));
+        assert!(!apply_lang_choice(&store, uid, Lang::En));
+        store.set_lang_mode(LangMode::Both);
+        // Сохранённый язык не перезаписан выбором в принудительном режиме.
+        assert_eq!(store.lang(uid), Lang::Ru);
+        assert!(apply_lang_choice(&store, uid, Lang::En));
+        assert_eq!(store.lang(uid), Lang::En);
+    }
+
+    #[test]
     fn restore_hold_notices_go_to_other_owners() {
         let owners = [1, 2, 3];
         let ids = |v: &[(i64, LangText)]| v.iter().map(|p| p.0).collect::<Vec<_>>();
@@ -6450,6 +6510,7 @@ mod tests {
         assert_eq!(parse_callback("set:psk:off"), Action::SetPsk(false));
         assert_eq!(parse_callback("set:slug:on"), Action::SetSlug(true));
         assert_eq!(parse_callback("set:slug:off"), Action::SetSlug(false));
+        assert_eq!(parse_callback("set:langmode"), Action::LangModeCycle);
         assert_eq!(parse_callback("add:psk:on"), Action::AddPsk(true));
         assert_eq!(parse_callback("add:psk:off"), Action::AddPsk(false));
         assert_eq!(parse_callback("backup"), Action::Backup);
@@ -6954,8 +7015,17 @@ mod tests {
                 &Default::default(),
             ),
             menu::language_select(),
-            menu::settings_menu(Lang::Ru, false, false, false, false, false, 2),
-            menu::settings_menu(Lang::Ru, true, true, true, true, true, 2),
+            menu::settings_menu(
+                Lang::Ru,
+                false,
+                false,
+                false,
+                false,
+                false,
+                2,
+                LangMode::Both,
+            ),
+            menu::settings_menu(Lang::Ru, true, true, true, true, true, 2, LangMode::Both),
             menu::bulk_count_menu(Lang::Ru),
             menu::bulk_expiry_menu(Lang::Ru),
             menu::psk_step(Lang::Ru, false),
@@ -7064,6 +7134,7 @@ mod tests {
             SetLang("ru".into()),
             SetPsk(false),
             SetSlug(false),
+            LangModeCycle,
             AddPsk(false),
             Backup,
             BackupNew,
@@ -7203,6 +7274,7 @@ mod tests {
                 SetLang(_) => {}
                 SetPsk(_) => {}
                 SetSlug(_) => {}
+                LangModeCycle => {}
                 AddPsk(_) => {}
                 Backup => {}
                 BackupNew => {}
@@ -7406,6 +7478,7 @@ mod tests {
             (Action::SetLang("en".into()), true, false),
             (Action::SetPsk(true), true, false),
             (Action::SetSlug(true), true, false),
+            (Action::LangModeCycle, true, false),
             (Action::SetConf(true), true, false),
             (Action::SetQr(true), true, false),
             (Action::SetLink(true), true, false),

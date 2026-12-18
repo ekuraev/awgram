@@ -6,6 +6,7 @@ use teloxide::types::{
 use crate::backup::Key;
 use crate::i18n::{self, Lang};
 use crate::store::{BackupRow, BackupSchedule};
+use crate::texts::LangMode;
 use crate::vpn::model::{format_handshake_compact, Client, ClientFilter, Expiry};
 use crate::vpn::validate::{NetPreset, RouteKey, RouteMode, RouteSelection};
 use crate::vpn::BackupFile;
@@ -517,6 +518,7 @@ pub fn language_select() -> InlineKeyboardMarkup {
     ]])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn settings_menu(
     lang: Lang,
     psk_default: bool,
@@ -525,12 +527,18 @@ pub fn settings_menu(
     deliver_qr: bool,
     deliver_link: bool,
     user_limit: i64,
+    mode: LangMode,
 ) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
-        vec![
+    let mut rows = Vec::new();
+    // В принудительном режиме язык один на всех — выбор языка не нужен.
+    if mode.forced().is_none() {
+        rows.push(vec![
             cb(&i18n::btn_lang_ru(lang), "set:lang:ru"),
             cb(&i18n::btn_lang_en(lang), "set:lang:en"),
-        ],
+        ]);
+    }
+    rows.push(vec![cb(&i18n::btn_lang_mode(lang, mode), "set:langmode")]);
+    rows.extend(vec![
         vec![cb(
             &i18n::btn_psk_toggle(lang, psk_default),
             if psk_default {
@@ -576,7 +584,8 @@ pub fn settings_menu(
             "set:ulimit",
         )],
         vec![cb(&i18n::btn_back(lang), "menu")],
-    ])
+    ]);
+    InlineKeyboardMarkup::new(rows)
 }
 
 // Подписи пресетов срока действия не входят в каталог `i18n` (см. brief задачи
@@ -2308,11 +2317,28 @@ mod tests {
 
     #[test]
     fn settings_menu_toggles_psk_data_by_current_value() {
-        let data_off =
-            all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true, 2));
+        let data_off = all_callback_data(&settings_menu(
+            Lang::Ru,
+            false,
+            false,
+            true,
+            true,
+            true,
+            2,
+            LangMode::Both,
+        ));
         assert!(data_off.contains(&"set:psk:on".to_string()));
         assert!(!data_off.contains(&"set:psk:off".to_string()));
-        let data_on = all_callback_data(&settings_menu(Lang::Ru, true, false, true, true, true, 2));
+        let data_on = all_callback_data(&settings_menu(
+            Lang::Ru,
+            true,
+            false,
+            true,
+            true,
+            true,
+            2,
+            LangMode::Both,
+        ));
         assert!(data_on.contains(&"set:psk:off".to_string()));
         assert!(data_on.contains(&"set:lang:ru".to_string()));
         assert!(data_on.contains(&"set:lang:en".to_string()));
@@ -2320,11 +2346,60 @@ mod tests {
     }
 
     #[test]
+    fn settings_menu_hides_language_buttons_in_single_mode() {
+        let both = all_callback_data(&settings_menu(
+            Lang::Ru,
+            false,
+            false,
+            true,
+            true,
+            true,
+            2,
+            LangMode::Both,
+        ));
+        assert!(both.contains(&"set:lang:ru".to_string()));
+        assert!(both.contains(&"set:lang:en".to_string()));
+        assert!(both.contains(&"set:langmode".to_string()));
+        for mode in [LangMode::Ru, LangMode::En] {
+            let single = all_callback_data(&settings_menu(
+                Lang::Ru,
+                false,
+                false,
+                true,
+                true,
+                true,
+                2,
+                mode,
+            ));
+            assert!(!single.contains(&"set:lang:ru".to_string()));
+            assert!(!single.contains(&"set:lang:en".to_string()));
+            assert!(single.contains(&"set:langmode".to_string()));
+        }
+    }
+
+    #[test]
     fn settings_menu_toggles_slug_data_by_current_value() {
-        let data_off =
-            all_callback_data(&settings_menu(Lang::Ru, false, false, true, true, true, 2));
+        let data_off = all_callback_data(&settings_menu(
+            Lang::Ru,
+            false,
+            false,
+            true,
+            true,
+            true,
+            2,
+            LangMode::Both,
+        ));
         assert!(data_off.contains(&"set:slug:on".to_string()));
-        let data_on = all_callback_data(&settings_menu(Lang::Ru, false, true, true, true, true, 2));
+        let data_on = all_callback_data(&settings_menu(
+            Lang::Ru,
+            false,
+            true,
+            true,
+            true,
+            true,
+            2,
+            LangMode::Both,
+        ));
         assert!(data_on.contains(&"set:slug:off".to_string()));
     }
 
@@ -2357,7 +2432,16 @@ mod tests {
 
     #[test]
     fn settings_menu_has_deliver_toggles() {
-        let data = all_callback_data(&settings_menu(Lang::Ru, true, false, true, false, true, 2));
+        let data = all_callback_data(&settings_menu(
+            Lang::Ru,
+            true,
+            false,
+            true,
+            false,
+            true,
+            2,
+            LangMode::Both,
+        ));
         assert!(data.contains(&"set:conf:off".to_string())); // on → эмитит off
         assert!(!data.contains(&"set:conf:on".to_string()));
         assert!(data.contains(&"set:qr:on".to_string())); // off → эмитит on
@@ -3019,7 +3103,7 @@ mod tests {
 
     #[test]
     fn settings_menu_has_default_limit_button() {
-        let kb = settings_menu(Lang::Ru, false, false, true, true, true, 3);
+        let kb = settings_menu(Lang::Ru, false, false, true, true, true, 3, LangMode::Both);
         assert!(all_callback_data(&kb).contains(&"set:ulimit".to_string()));
         assert!(label_of(&kb, "set:ulimit").unwrap().contains('3'));
     }

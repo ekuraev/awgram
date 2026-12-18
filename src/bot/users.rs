@@ -1101,7 +1101,7 @@ pub async fn revoke_invites(
 async fn user_home(bot: &Bot, chat: ChatId, store: &Store, uid: i64, welcome: bool) {
     if !store.has_lang(uid) {
         let _ = bot
-            .send_message(chat, i18n::choose_language())
+            .send_message(chat, i18n::choose_language(store.lang_mode()))
             .reply_markup(menu::language_select())
             .await;
         return;
