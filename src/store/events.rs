@@ -35,6 +35,16 @@ pub enum EventKind {
     BlockRu,
     Port,
     ExitIp,
+    UserAdd,
+    UserRemove,
+    UserLimit,
+    UserExpiry,
+    UserExpired,
+    UserInviteCreate,
+    UserInviteUse,
+    UserInviteRevoke,
+    UserAssign,
+    UserUnassign,
 }
 
 impl EventKind {
@@ -65,6 +75,16 @@ impl EventKind {
             EventKind::BlockRu => "block_ru",
             EventKind::Port => "port",
             EventKind::ExitIp => "exit_ip",
+            EventKind::UserAdd => "user_add",
+            EventKind::UserRemove => "user_remove",
+            EventKind::UserLimit => "user_limit",
+            EventKind::UserExpiry => "user_expiry",
+            EventKind::UserExpired => "user_expired",
+            EventKind::UserInviteCreate => "user_invite_create",
+            EventKind::UserInviteUse => "user_invite_use",
+            EventKind::UserInviteRevoke => "user_invite_revoke",
+            EventKind::UserAssign => "user_assign",
+            EventKind::UserUnassign => "user_unassign",
         }
     }
 }
@@ -163,5 +183,19 @@ mod tests {
         assert_eq!(EventKind::InviteCreate.as_str(), "invite_create");
         assert_eq!(EventKind::InviteUse.as_str(), "invite_use");
         assert_eq!(EventKind::InviteRevoke.as_str(), "invite_revoke");
+    }
+
+    #[test]
+    fn user_event_kinds_have_stable_strings() {
+        assert_eq!(EventKind::UserAdd.as_str(), "user_add");
+        assert_eq!(EventKind::UserRemove.as_str(), "user_remove");
+        assert_eq!(EventKind::UserLimit.as_str(), "user_limit");
+        assert_eq!(EventKind::UserExpiry.as_str(), "user_expiry");
+        assert_eq!(EventKind::UserExpired.as_str(), "user_expired");
+        assert_eq!(EventKind::UserInviteCreate.as_str(), "user_invite_create");
+        assert_eq!(EventKind::UserInviteUse.as_str(), "user_invite_use");
+        assert_eq!(EventKind::UserInviteRevoke.as_str(), "user_invite_revoke");
+        assert_eq!(EventKind::UserAssign.as_str(), "user_assign");
+        assert_eq!(EventKind::UserUnassign.as_str(), "user_unassign");
     }
 }

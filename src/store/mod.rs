@@ -13,6 +13,7 @@ mod groups;
 mod rename;
 mod settings;
 mod stats;
+mod users;
 
 pub use backups::{BackupKind, BackupRow};
 pub use events::{EventKind, EventRow};
@@ -22,6 +23,7 @@ pub use groups::{
 };
 pub use settings::{BackupFailure, BackupSchedule, Period};
 pub use stats::{PeriodTotals, Sample, TrafficSummary};
+pub use users::{UserAdd, UserInviteUse, UserRow, USER_LIMIT_DEFAULT, USER_LIMIT_MAX};
 
 /// SQL-батчи миграций: индекс в массиве + 1 == schema_version после применения.
 /// Только добавлять в конец — существующие батчи менять нельзя (уже применены
@@ -121,6 +123,31 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         clients    INTEGER,
         groups     INTEGER
     );
+    "#,
+    // v4: самообслуживание (users): пользователи сами выпускают конфиги.
+    // Владение конфигом — clients.owner_user_id; приглашения отдельные от групповых.
+    r#"
+    CREATE TABLE users(
+        user_id     INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL DEFAULT '',
+        username    TEXT,
+        prefix      TEXT NOT NULL UNIQUE,
+        max_configs INTEGER,
+        expires_at  INTEGER,
+        warn_stage  INTEGER NOT NULL DEFAULT 0,
+        expired_done INTEGER NOT NULL DEFAULT 0,
+        added_at    INTEGER NOT NULL,
+        added_by    INTEGER NOT NULL
+    );
+    CREATE TABLE user_invites(
+        token      TEXT PRIMARY KEY,
+        created_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_by    INTEGER,
+        used_at    INTEGER
+    );
+    ALTER TABLE clients ADD COLUMN owner_user_id INTEGER;
     "#,
 ];
 
@@ -235,7 +262,7 @@ mod tests {
     fn open_creates_schema_and_version() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("sub/awgram.db")).unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
     }
 
     #[test]
@@ -244,13 +271,13 @@ mod tests {
         let path = dir.path().join("awgram.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
     }
 
     #[test]
     fn in_memory_store_works() {
         let store = Store::open_in_memory();
-        assert_eq!(store.schema_version(), 3);
+        assert_eq!(store.schema_version(), 4);
     }
 
     #[test]

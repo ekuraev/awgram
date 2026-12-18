@@ -90,7 +90,7 @@ pub struct BackupFailure {
 }
 
 impl Store {
-    fn get_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+    pub(super) fn get_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.with_conn(|c| {
             c.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
                 r.get::<_, String>(0)
@@ -100,7 +100,7 @@ impl Store {
         .and_then(|v| serde_json::from_str(&v).ok())
     }
 
-    fn set_json<T: serde::Serialize>(&self, key: &str, value: &T) {
+    pub(super) fn set_json<T: serde::Serialize>(&self, key: &str, value: &T) {
         let json = serde_json::to_string(value).expect("настройки сериализуемы");
         if let Err(e) = self.with_conn(|c| {
             c.execute(

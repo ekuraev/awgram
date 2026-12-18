@@ -1,0 +1,587 @@
+//! Пользователи самообслуживания: свои конфиги, лимиты, срок, приглашения.
+//! Владение конфигом — clients.owner_user_id (бот-слой знает только БД;
+//! сами клиенты создаёт/удаляет vpn-слой).
+
+use rusqlite::OptionalExtension;
+
+use crate::store::groups::{gen_invite_token, INVITE_TTL_SECS};
+use crate::store::Store;
+
+/// Верхняя граница лимита конфигов (и личного, и по умолчанию).
+pub const USER_LIMIT_MAX: i64 = 50;
+/// Лимит по умолчанию, пока владелец не менял настройку.
+pub const USER_LIMIT_DEFAULT: i64 = 2;
+
+const KEY_MAX_DEFAULT: &str = "user_max_configs_default";
+const KEY_EXPIRY_HOLD: &str = "users_expiry_hold";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserRow {
+    pub user_id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub prefix: String,
+    pub max_configs: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub warn_stage: i64,
+    pub expired_done: bool,
+    pub added_at: i64,
+    pub added_by: i64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum UserAdd {
+    Added(UserRow),
+    /// Пользователь уже есть — вернулась существующая строка.
+    Exists(UserRow),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum UserInviteUse {
+    Joined(UserRow),
+    /// Уже пользователь: токен не тратится.
+    AlreadyUser(UserRow),
+    /// Токен не найден / истёк / использован / отозван (или ошибка БД).
+    Invalid,
+}
+
+const USER_COLS: &str = "user_id, name, username, prefix, max_configs, expires_at, \
+                         warn_stage, expired_done, added_at, added_by";
+
+fn map_user(r: &rusqlite::Row) -> rusqlite::Result<UserRow> {
+    Ok(UserRow {
+        user_id: r.get(0)?,
+        name: r.get(1)?,
+        username: r.get(2)?,
+        prefix: r.get(3)?,
+        max_configs: r.get(4)?,
+        expires_at: r.get(5)?,
+        warn_stage: r.get(6)?,
+        expired_done: r.get::<_, i64>(7)? != 0,
+        added_at: r.get(8)?,
+        added_by: r.get(9)?,
+    })
+}
+
+fn select_user(c: &rusqlite::Connection, user_id: i64) -> rusqlite::Result<Option<UserRow>> {
+    c.query_row(
+        &format!("SELECT {USER_COLS} FROM users WHERE user_id=?1"),
+        [user_id],
+        map_user,
+    )
+    .optional()
+}
+
+/// Случайный префикс `[a-z][a-z0-9]{2}`.
+fn gen_prefix() -> String {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut s = String::with_capacity(3);
+    s.push(LETTERS[rand::random_range(0..LETTERS.len())] as char);
+    for _ in 0..2 {
+        s.push(CHARS[rand::random_range(0..CHARS.len())] as char);
+    }
+    s
+}
+
+/// INSERT пользователя с подбором свободного префикса (до 50 попыток).
+/// Вызывать под одним захватом соединения, user_id заведомо свободен.
+fn insert_user(
+    c: &rusqlite::Connection,
+    user_id: i64,
+    name: &str,
+    username: Option<&str>,
+    added_by: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let mut last = None;
+    for _ in 0..50 {
+        match c.execute(
+            "INSERT INTO users(user_id, name, username, prefix, added_at, added_by)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![user_id, name, username, gen_prefix(), now, added_by],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(f, m))
+                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                last = Some(rusqlite::Error::SqliteFailure(f, m));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("цикл выполнился хотя бы раз"))
+}
+
+impl Store {
+    /// Добавляет пользователя с новым уникальным префиксом. Ошибка БД (в
+    /// т.ч. исчерпание 50 попыток подбора префикса — практически
+    /// невозможно) — паника: вариантов результата для неё нет, а молча
+    /// «потерять» пользователя хуже.
+    pub fn add_user(
+        &self,
+        user_id: i64,
+        name: &str,
+        username: Option<&str>,
+        added_by: i64,
+        now: i64,
+    ) -> UserAdd {
+        let res = self.with_conn(|c| {
+            if let Some(u) = select_user(c, user_id)? {
+                return Ok(UserAdd::Exists(u));
+            }
+            insert_user(c, user_id, name, username, added_by, now)?;
+            let u = select_user(c, user_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok(UserAdd::Added(u))
+        });
+        match res {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, user_id, "не удалось добавить пользователя");
+                panic!("не удалось добавить пользователя: {e}");
+            }
+        }
+    }
+
+    pub fn user(&self, user_id: i64) -> Option<UserRow> {
+        self.with_conn(|c| select_user(c, user_id))
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, user_id, "не удалось прочитать пользователя");
+                None
+            })
+    }
+
+    /// По имени без учёта регистра, затем по user_id.
+    pub fn list_users(&self) -> Vec<UserRow> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {USER_COLS} FROM users ORDER BY name COLLATE NOCASE, user_id"
+            ))?;
+            let rows = stmt.query_map([], map_user)?;
+            rows.collect()
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "не удалось прочитать пользователей");
+            Vec::new()
+        })
+    }
+
+    /// Обновляет показываемые имя и @username (зовётся при обращении к боту).
+    pub fn touch_user(&self, user_id: i64, name: &str, username: Option<&str>) {
+        if let Err(e) = self.with_conn(|c| {
+            c.execute(
+                "UPDATE users SET name=?2, username=?3 WHERE user_id=?1",
+                rusqlite::params![user_id, name, username],
+            )
+        }) {
+            tracing::error!(error = %e, user_id, "не удалось обновить имя пользователя");
+        }
+    }
+
+    /// false — пользователя нет (или ошибка БД).
+    pub fn set_user_limit(&self, user_id: i64, max: Option<i64>) -> bool {
+        self.exec_user(
+            user_id,
+            "UPDATE users SET max_configs=?2 WHERE user_id=?1",
+            max,
+            "не удалось сохранить лимит пользователя",
+        )
+    }
+
+    /// Новый срок сбрасывает стадии предупреждений и признак «истечение
+    /// обработано». false — пользователя нет (или ошибка БД).
+    pub fn set_user_expiry(&self, user_id: i64, expires_at: Option<i64>) -> bool {
+        self.exec_user(
+            user_id,
+            "UPDATE users SET expires_at=?2, warn_stage=0, expired_done=0 WHERE user_id=?1",
+            expires_at,
+            "не удалось сохранить срок пользователя",
+        )
+    }
+
+    fn exec_user(&self, user_id: i64, sql: &str, v: Option<i64>, msg: &str) -> bool {
+        match self.with_conn(|c| c.execute(sql, rusqlite::params![user_id, v])) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                tracing::error!(error = %e, user_id, "{msg}");
+                false
+            }
+        }
+    }
+
+    pub fn set_user_warn_stage(&self, user_id: i64, stage: i64) {
+        if let Err(e) = self.with_conn(|c| {
+            c.execute(
+                "UPDATE users SET warn_stage=?2 WHERE user_id=?1",
+                rusqlite::params![user_id, stage],
+            )
+        }) {
+            tracing::error!(error = %e, user_id, "не удалось сохранить стадию предупреждения");
+        }
+    }
+
+    pub fn set_user_expired_done(&self, user_id: i64) {
+        if let Err(e) = self.with_conn(|c| {
+            c.execute(
+                "UPDATE users SET expired_done=1 WHERE user_id=?1",
+                [user_id],
+            )
+        }) {
+            tracing::error!(error = %e, user_id, "не удалось отметить истечение пользователя");
+        }
+    }
+
+    /// Удаляет пользователя; его клиенты остаются в clients без владельца
+    /// (удаление самих VPN-клиентов — дело вызывающего).
+    pub fn remove_user(&self, user_id: i64) {
+        if let Err(e) = self.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE clients SET owner_user_id=NULL WHERE owner_user_id=?1",
+                [user_id],
+            )?;
+            tx.execute("DELETE FROM users WHERE user_id=?1", [user_id])?;
+            tx.commit()
+        }) {
+            tracing::error!(error = %e, user_id, "не удалось удалить пользователя");
+        }
+    }
+
+    pub fn user_max_default(&self) -> i64 {
+        self.get_json(KEY_MAX_DEFAULT).unwrap_or(USER_LIMIT_DEFAULT)
+    }
+
+    pub fn set_user_max_default(&self, v: i64) {
+        self.set_json(KEY_MAX_DEFAULT, &v);
+    }
+
+    /// Действующий лимит: личный или значение по умолчанию.
+    pub fn user_limit(&self, u: &UserRow) -> i64 {
+        u.max_configs.unwrap_or_else(|| self.user_max_default())
+    }
+
+    /// Пауза истечения сроков (напр. после восстановления из бэкапа).
+    pub fn users_expiry_hold(&self) -> bool {
+        self.get_json(KEY_EXPIRY_HOLD).unwrap_or(false)
+    }
+
+    pub fn set_users_expiry_hold(&self, on: bool) {
+        self.set_json(KEY_EXPIRY_HOLD, &on);
+    }
+
+    // ---- владение конфигами ----
+
+    /// Привязка клиента к пользователю (None — отвязка). Строки clients может
+    /// ещё не быть — upsert, как assign_client_group; «оживляет» удалённого.
+    pub fn set_client_owner(&self, name: &str, owner: Option<i64>, now: i64) {
+        if let Err(e) = self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO clients(name, ip, first_seen, last_seen, owner_user_id)
+                 VALUES(?1, '', ?2, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET owner_user_id=?3, removed_at=NULL",
+                rusqlite::params![name, now, owner],
+            )
+        }) {
+            tracing::error!(error = %e, client = name, "не удалось привязать клиента к пользователю");
+        }
+    }
+
+    /// Владелец живого клиента.
+    pub fn client_owner(&self, name: &str) -> Option<i64> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT owner_user_id FROM clients WHERE name=?1 AND removed_at IS NULL",
+                [name],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn user_client_names(&self, user_id: i64) -> Vec<String> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name FROM clients WHERE owner_user_id=?1 AND removed_at IS NULL
+                 ORDER BY name",
+            )?;
+            let rows = stmt.query_map([user_id], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, user_id, "не удалось прочитать конфиги пользователя");
+            Vec::new()
+        })
+    }
+
+    pub fn user_client_count(&self, user_id: i64) -> i64 {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM clients WHERE owner_user_id=?1 AND removed_at IS NULL",
+                [user_id],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(0)
+    }
+
+    pub fn mark_client_removed(&self, name: &str, now: i64) {
+        if let Err(e) = self.with_conn(|c| {
+            c.execute(
+                "UPDATE clients SET removed_at=?2 WHERE name=?1 AND removed_at IS NULL",
+                rusqlite::params![name, now],
+            )
+        }) {
+            tracing::error!(error = %e, client = name, "не удалось пометить клиента удалённым");
+        }
+    }
+
+    pub fn has_user_clients(&self) -> bool {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clients
+                 WHERE owner_user_id IS NOT NULL AND removed_at IS NULL)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .map(|v| v > 0)
+        .unwrap_or(false)
+    }
+
+    // ---- приглашения ----
+
+    /// None — ошибка БД: ссылки нет.
+    pub fn create_user_invite(&self, created_by: i64, now: i64) -> Option<String> {
+        let token = gen_invite_token();
+        match self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO user_invites(token, created_by, created_at, expires_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![token, created_by, now, now + INVITE_TTL_SECS],
+            )
+        }) {
+            Ok(_) => Some(token),
+            Err(e) => {
+                tracing::error!(error = %e, "не удалось создать приглашение пользователя");
+                None
+            }
+        }
+    }
+
+    pub fn active_user_invites(&self, now: i64) -> i64 {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM user_invites WHERE used_by IS NULL AND expires_at > ?1",
+                [now],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(0)
+    }
+
+    /// Удаляет неиспользованные приглашения; возвращает сколько.
+    pub fn revoke_user_invites(&self) -> usize {
+        self.with_conn(|c| c.execute("DELETE FROM user_invites WHERE used_by IS NULL", []))
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "не удалось отозвать приглашения пользователей");
+                0
+            })
+    }
+
+    /// Одна транзакция: токен жив → если пользователь уже есть, токен не
+    /// тратится (AlreadyUser); иначе пользователь создаётся (added_by —
+    /// автор приглашения) и токен помечается использованным.
+    pub fn use_user_invite(
+        &self,
+        token: &str,
+        user_id: i64,
+        name: &str,
+        username: Option<&str>,
+        now: i64,
+    ) -> UserInviteUse {
+        let res = self.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            let created_by: Option<i64> = tx
+                .query_row(
+                    "SELECT created_by FROM user_invites
+                     WHERE token=?1 AND used_by IS NULL AND expires_at > ?2",
+                    rusqlite::params![token, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(created_by) = created_by else {
+                return Ok(UserInviteUse::Invalid);
+            };
+            if let Some(u) = select_user(&tx, user_id)? {
+                return Ok(UserInviteUse::AlreadyUser(u));
+            }
+            insert_user(&tx, user_id, name, username, created_by, now)?;
+            tx.execute(
+                "UPDATE user_invites SET used_by=?1, used_at=?2 WHERE token=?3",
+                rusqlite::params![user_id, now, token],
+            )?;
+            let u = select_user(&tx, user_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            tx.commit()?;
+            Ok(UserInviteUse::Joined(u))
+        });
+        res.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "не удалось применить приглашение пользователя");
+            UserInviteUse::Invalid
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::INVITE_TTL_SECS;
+
+    #[test]
+    fn add_user_generates_unique_prefix_and_reports_exists() {
+        let s = Store::open_in_memory();
+        let UserAdd::Added(a) = s.add_user(10, "Ivan", Some("ivan"), 1, 100) else {
+            panic!()
+        };
+        let UserAdd::Added(b) = s.add_user(11, "Olga", None, 1, 100) else {
+            panic!()
+        };
+        assert_ne!(a.prefix, b.prefix);
+        assert!(
+            a.prefix.len() == 3
+                && a.prefix.as_bytes()[0].is_ascii_lowercase()
+                && a.prefix
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        );
+        assert!(
+            matches!(s.add_user(10, "X", None, 1, 200), UserAdd::Exists(u) if u.name == "Ivan")
+        );
+    }
+
+    #[test]
+    fn limit_follows_default_until_personal_is_set() {
+        let s = Store::open_in_memory();
+        let UserAdd::Added(u) = s.add_user(10, "Ivan", None, 1, 100) else {
+            panic!()
+        };
+        assert_eq!(s.user_limit(&u), 2);
+        s.set_user_max_default(5);
+        assert_eq!(s.user_limit(&s.user(10).unwrap()), 5);
+        assert!(s.set_user_limit(10, Some(1)));
+        assert_eq!(s.user_limit(&s.user(10).unwrap()), 1);
+        assert!(s.set_user_limit(10, None));
+        assert_eq!(s.user_limit(&s.user(10).unwrap()), 5);
+        assert!(!s.set_user_limit(99, Some(1)));
+    }
+
+    #[test]
+    fn ownership_counts_only_live_clients() {
+        let s = Store::open_in_memory();
+        assert!(!s.has_user_clients());
+        s.set_client_owner("b", Some(10), 100);
+        s.set_client_owner("a", Some(10), 100);
+        assert!(s.has_user_clients());
+        assert_eq!(s.user_client_count(10), 2);
+        assert_eq!(s.user_client_names(10), vec!["a", "b"]);
+        assert_eq!(s.client_owner("a"), Some(10));
+        s.mark_client_removed("a", 200);
+        assert_eq!(s.user_client_count(10), 1);
+        assert_eq!(s.client_owner("a"), None);
+        // повторная привязка оживляет
+        s.set_client_owner("a", Some(10), 300);
+        assert_eq!(s.client_owner("a"), Some(10));
+        s.set_client_owner("a", None, 300);
+        assert_eq!(s.client_owner("a"), None);
+    }
+
+    #[test]
+    fn remove_user_detaches_clients() {
+        let s = Store::open_in_memory();
+        s.add_user(10, "Ivan", None, 1, 100);
+        s.set_client_owner("b", Some(10), 100);
+        s.remove_user(10);
+        assert!(s.user(10).is_none());
+        assert_eq!(s.client_owner("b"), None);
+        let rows: i64 = s
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM clients WHERE name='b'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn set_user_expiry_resets_stages() {
+        let s = Store::open_in_memory();
+        s.add_user(10, "Ivan", None, 1, 100);
+        s.set_user_warn_stage(10, 2);
+        s.set_user_expired_done(10);
+        let u = s.user(10).unwrap();
+        assert_eq!((u.warn_stage, u.expired_done), (2, true));
+        assert!(s.set_user_expiry(10, Some(5000)));
+        let u = s.user(10).unwrap();
+        assert_eq!(
+            (u.warn_stage, u.expired_done, u.expires_at),
+            (0, false, Some(5000))
+        );
+        assert!(!s.set_user_expiry(99, None));
+    }
+
+    #[test]
+    fn touch_and_list_order() {
+        let s = Store::open_in_memory();
+        s.add_user(12, "bob", None, 1, 100);
+        s.add_user(11, "Alice", None, 1, 100);
+        s.add_user(10, "alice", None, 1, 100);
+        let ids: Vec<i64> = s.list_users().iter().map(|u| u.user_id).collect();
+        assert_eq!(ids, vec![10, 11, 12]);
+        s.touch_user(12, "Zed", Some("zed"));
+        let u = s.user(12).unwrap();
+        assert_eq!(
+            (u.name.as_str(), u.username.as_deref()),
+            ("Zed", Some("zed"))
+        );
+    }
+
+    #[test]
+    fn invite_is_single_use_and_expires() {
+        let s = Store::open_in_memory();
+        let t = s.create_user_invite(1, 1000).unwrap();
+        assert_eq!(s.active_user_invites(1000), 1);
+        assert!(matches!(
+            s.use_user_invite(&t, 20, "Ivan", None, 1001),
+            UserInviteUse::Joined(u) if u.user_id == 20 && u.added_by == 1
+        ));
+        assert!(matches!(
+            s.use_user_invite(&t, 21, "Olga", None, 1002),
+            UserInviteUse::Invalid
+        ));
+        assert!(s.user(21).is_none());
+        let t2 = s.create_user_invite(1, 1000).unwrap();
+        assert_eq!(s.active_user_invites(1000), 1);
+        assert!(matches!(
+            s.use_user_invite(&t2, 20, "Ivan", None, 1003),
+            UserInviteUse::AlreadyUser(_)
+        ));
+        assert_eq!(s.active_user_invites(1003), 1);
+        assert!(matches!(
+            s.use_user_invite(&t2, 22, "X", None, 1000 + INVITE_TTL_SECS + 1),
+            UserInviteUse::Invalid
+        ));
+        assert_eq!(s.revoke_user_invites(), 1);
+        assert_eq!(s.active_user_invites(1003), 0);
+    }
+
+    #[test]
+    fn hold_flag_roundtrip() {
+        let s = Store::open_in_memory();
+        assert!(!s.users_expiry_hold());
+        s.set_users_expiry_hold(true);
+        assert!(s.users_expiry_hold());
+        s.set_users_expiry_hold(false);
+        assert!(!s.users_expiry_hold());
+    }
+}
