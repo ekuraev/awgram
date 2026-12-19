@@ -7,6 +7,11 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
 
 ### 🇷🇺 Русский
 
+> Версия 0.15.0 отдельным релизом не выходила, её изменения входят в этот
+> релиз: пользователи с самообслуживанием, сроки доступа и передача конфигов.
+> При обновлении с 0.14.0 схема БД бота обновится сама (v3 → v4). Подробности —
+> в разделе [0.15.0](https://github.com/ekuraev/awgram/blob/v0.16.0/CHANGELOG.md#0150--2026-12-19).
+
 #### ✨ Добавлено
 
 - **Свои тексты** — «⚙️ Настройки → ✏️ Тексты» у владельца. Восемь
@@ -46,10 +51,11 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   приветствие.
 - В режиме одного языка у пользователя скрыта кнопка «🌐 Язык».
 - Тексты, срок и аудитория объявления и режим языков хранятся в БД бота
-  и входят в её бэкап. Миграция БД не нужна, изменений в `config.toml` и
-  `install.sh` нет.
-- Документация (README, [docs/operations.md](docs/operations.md)): раздел
-  «Свои тексты, объявления и режим языков».
+  и входят в её бэкап. Новой миграции БД нет (схема та же, что в 0.15.0),
+  изменений в `config.toml` и `install.sh` нет.
+- Документация: отдельное руководство [docs/texts.md](docs/texts.md) —
+  слоты, подстановки, разметка и лимиты, объявление с рассылкой, формат
+  файла и режим языков; краткий раздел в README.
 
 #### 🐛 Исправлено
 
@@ -57,6 +63,11 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   приветствия: оно приходит сразу после выбора языка.
 
 ### 🇬🇧 English
+
+> Version 0.15.0 was not published as a separate release; its changes are part
+> of this one: self-service users, access deadlines and config hand-over.
+> When updating from 0.14.0 the bot DB schema upgrades itself (v3 → v4). Details
+> are in the [0.15.0](https://github.com/ekuraev/awgram/blob/v0.16.0/CHANGELOG.md#0150--2026-12-19) section.
 
 #### ✨ Added
 
@@ -95,10 +106,13 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
   welcome; `/start` also delivers a welcome that did not arrive.
 - In single-language mode the user's «🌐 Language» button is hidden.
 - Texts, the announcement's period and audience, and the language mode are
-  stored in the bot DB and travel with its backup. No DB migration, and no
-  changes to `config.toml` or `install.sh`.
-- Documentation (README, [docs/operations.en.md](docs/operations.en.md)): a
-  «Custom texts, announcements and language mode» section.
+  stored in the bot DB and travel with its backup. No new DB migration (the
+  schema is the same as in 0.15.0), and no changes to `config.toml` or
+  `install.sh`.
+- Documentation: a separate guide, [docs/texts.en.md](docs/texts.en.md) —
+  slots, placeholders, markup and limits, the announcement and its
+  broadcast, the file format and the language mode; a short section in the
+  README.
 
 #### 🐛 Fixed
 
@@ -1972,7 +1986,8 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
-[0.15.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...v0.15.0
+[0.16.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...v0.16.0
+[0.15.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...15527ae
 [0.14.0]: https://github.com/ekuraev/awgram/compare/v0.13.7...v0.14.0
 [0.13.7]: https://github.com/ekuraev/awgram/compare/v0.13.6...v0.13.7
 [0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6

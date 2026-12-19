@@ -154,7 +154,10 @@ as before.
   come back when you return to «both».
 - 📤 **File**: «📤 Export» sends `awgram-texts.toml` with all the texts,
   «📥 Import» applies such a file after a check and a summary. The format
-  and rules are in [docs/operations.en.md](docs/operations.en.md#custom-texts-announcements-and-language-mode).
+  and rules are in [docs/texts.en.md](docs/texts.en.md#export-and-import-as-a-file).
+
+The full guide with examples, markup rules and limits is
+[docs/texts.en.md](docs/texts.en.md).
 
 ### Server
 
