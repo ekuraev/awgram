@@ -7,10 +7,10 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
 
 ### 🇷🇺 Русский
 
-> Версия 0.15.0 отдельным релизом не выходила, её изменения входят в этот
-> релиз: пользователи с самообслуживанием, сроки доступа и передача конфигов.
-> При обновлении с 0.14.0 схема БД бота обновится сама (v3 → v4). Подробности —
-> в разделе [0.15.0](https://github.com/ekuraev/awgram/blob/v0.16.0/CHANGELOG.md#0150--2026-12-19).
+> Обновляетесь с 0.14.0 или старше? Этот релиз включает и всё из
+> [0.15.0](https://github.com/ekuraev/awgram/releases/tag/v0.15.0):
+> пользователи с самообслуживанием, сроки доступа, передача конфигов;
+> схема БД бота обновится сама (v3 → v4).
 
 #### ✨ Добавлено
 
@@ -64,10 +64,10 @@ Format — [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning 
 
 ### 🇬🇧 English
 
-> Version 0.15.0 was not published as a separate release; its changes are part
-> of this one: self-service users, access deadlines and config hand-over.
-> When updating from 0.14.0 the bot DB schema upgrades itself (v3 → v4). Details
-> are in the [0.15.0](https://github.com/ekuraev/awgram/blob/v0.16.0/CHANGELOG.md#0150--2026-12-19) section.
+> Updating from 0.14.0 or older? This release also includes everything from
+> [0.15.0](https://github.com/ekuraev/awgram/releases/tag/v0.15.0):
+> self-service users, access deadlines, config hand-over; the bot DB schema
+> upgrades itself (v3 → v4).
 
 #### ✨ Added
 
@@ -1986,8 +1986,8 @@ config paths have changed. On a running VPS, perform once:
 - Environment diagnostics (🔬 button), ⏳ client expiry badges.
 - RU/EN localization, PSK default, backup/restore, persistent state.
 
-[0.16.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...v0.16.0
-[0.15.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...15527ae
+[0.16.0]: https://github.com/ekuraev/awgram/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/ekuraev/awgram/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ekuraev/awgram/compare/v0.13.7...v0.14.0
 [0.13.7]: https://github.com/ekuraev/awgram/compare/v0.13.6...v0.13.7
 [0.13.6]: https://github.com/ekuraev/awgram/compare/v0.13.5...v0.13.6
